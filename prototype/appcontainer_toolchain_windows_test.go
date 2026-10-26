@@ -109,12 +109,19 @@ func TestAppContainer_DependencyLoad(t *testing.T) {
 	defer windows.FreeSid(sid)
 	sidStr := sidString(t, sid)
 
-	pythonExe, pyErr := exec.LookPath("python")
-	nodeExe, ndErr := exec.LookPath("node")
-	if pyErr != nil {
-		t.Skip("python 不在 PATH——跳过 python 靶")
-	}
-	t.Logf("靶标: python=%s node=%v", pythonExe, nodeExe)
+	// AT-7 系统性修复（实例③，2026-09-14）：「找到了」≠「是对的」。
+	//
+	// `exec.LookPath` 只确认"同名二进制在 PATH 里"，不确认它是**真实解释器**。
+	// 本机实机证据：`%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe` 是 **0 字节别名桩**，
+	// 且真的在 PATH 里（`Get-Command python -All` 第 2 顺位）。命中它 ⇒ `pyRoot` 指向
+	// `WindowsApps`，整个 ACL 靶测的就是**错的目录**。
+	//
+	// ⇒ 复用 AT-7 范式（`provider_bwrap_linux.go:90`「不信静态存在——实机跑通才算数」）：
+	// **宿主机侧实机跑一次** `--version`，跑不通 ⇒ **判定环境不可用**（不静默放行）。
+	pythonExe := mustVerifyInterpreter(t, "python")
+	nodeExe, nodeOK := verifyInterpreter("node")
+
+	t.Logf("靶标: python=%s（已过功能性探测） node=%v（available=%v）", pythonExe, nodeExe, nodeOK)
 	pyRoot := filepath.Dir(pythonExe)
 
 	// —— A1. python 未授予：loader 面裁决（预期=启动即死，记录精确失败签名）——
@@ -135,7 +142,7 @@ func TestAppContainer_DependencyLoad(t *testing.T) {
 	t.Logf("A2 python 授予后=跑通（%q）", strings.TrimSpace(out))
 
 	// —— B1. node 未授予（Program Files 驻留——系统目录读面是否覆盖 Program Files）——
-	if ndErr == nil {
+	if nodeOK {
 		code, out = runInAppContainer(t, sid, `"`+nodeExe+`" -e "console.log('node-ac-ok')"`, 60*time.Second)
 		if code == 0 && strings.Contains(out, "node-ac-ok") {
 			t.Logf("B1 node 未授予=跑通（Program Files 在默认读面内）")
@@ -143,6 +150,33 @@ func TestAppContainer_DependencyLoad(t *testing.T) {
 			t.Logf("B1 node 未授予=失败（exit=%d 0x%08X）out=%q——Program Files 不在默认读面", code, uint32(code), strings.TrimSpace(out))
 		}
 	}
+}
+
+// ── verifyInterpreter / mustVerifyInterpreter（实例③ 的宿主机侧功能性验证）──────
+//
+// 与 AT-7 的 `resolveVerifiedBash` 同一范式：**resolve → 实机跑一次 → 校验行为**。
+// 判据：`exec.Command(bin, "--version").CombinedOutput()` 成功（exit 0 且能产出文本）。
+// **0 字节别名桩**（`WindowsApps\python.exe` 之类）会非零退出或触发应用商店，
+// 要么报错要么输出为空 ⇒ 被这里拒掉。
+func verifyInterpreter(name string) (string, bool) {
+	bin, err := exec.LookPath(name)
+	if err != nil {
+		return "", false
+	}
+	out, verr := exec.Command(bin, "--version").CombinedOutput()
+	if verr != nil || len(strings.TrimSpace(string(out))) == 0 {
+		return bin, false
+	}
+	return bin, true
+}
+
+func mustVerifyInterpreter(t *testing.T, name string) string {
+	t.Helper()
+	bin, ok := verifyInterpreter(name)
+	if !ok {
+		t.Skipf("%s 功能性探测失败——命中 %q 但跑不起来（可能是 0 字节别名桩）；跳过该靶", name, bin)
+	}
+	return bin
 }
 
 // TestAppContainer_Loopback 疑虑(2)裁决——回环四场景矩阵。
@@ -187,7 +221,12 @@ func TestAppContainer_Loopback(t *testing.T) {
 		t.Fatalf("宿主监听失败: %v", err)
 	}
 	defer hostLn.Close()
-	go func() { c, _ := hostLn.Accept(); if c != nil { c.Close() } }()
+	go func() {
+		c, _ := hostLn.Accept()
+		if c != nil {
+			c.Close()
+		}
+	}()
 	code, out = runInAppContainer(t, sid, `"`+probe+`" dial 127.0.0.1:18732`, 30*time.Second)
 	s3 := "拒"
 	if strings.Contains(out, "DIAL-OK") {
