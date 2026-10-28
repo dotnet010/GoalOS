@@ -15,13 +15,15 @@ import (
 	openai "github.com/sashabaranov/go-openai"
 
 	"github.com/goalos/goalos/internal/llm"
+	llmopenai "github.com/goalos/goalos/internal/llm/openai"
 )
 
 // OllamaClient 通过 Ollama 的 OpenAI 兼容 API 调用本地 LLM。
 // baseURL 可通过配置文件或环境变量 OLLAMA_BASE_URL 设置。
 type OllamaClient struct {
 	model     string
-	client    *openai.Client
+	client    *openai.Client // 仅保留给尚未迁移的旧 ChatStream 入口
+	provider  *llmopenai.Client
 	baseURL   string // 完整的 Ollama 基础 URL
 	maxTokens int
 }
@@ -45,7 +47,19 @@ func NewOllamaClient(model, baseURL string, maxTokens int) *OllamaClient {
 	} else {
 		o.maxTokens = inferOllamaMaxTokens(model)
 	}
+	o.provider = llmopenai.NewClient(llmopenai.Config{
+		BaseURL:   strings.TrimRight(baseURL, "/") + "/v1",
+		APIKey:    "ollama",
+		Model:     model,
+		MaxTokens: o.maxTokens,
+	})
 	return o
+}
+
+// SetExchangeObserver 仅供调用方在启动并发请求前安装原始 HTTP 证据记录。
+// 当前只覆盖已迁移的非流式 Complete；旧 ChatStream 不经过此适配器。
+func (o *OllamaClient) SetExchangeObserver(observer func(llmopenai.Exchange) error) {
+	o.provider.SetExchangeObserver(observer)
 }
 
 // inferOllamaMaxTokens 根据模型名推断合理的 maxTokens。
@@ -127,46 +141,13 @@ func (o *OllamaClient) Chat(ctx context.Context, req *llm.ChatRequest) (*llm.Cha
 }
 
 // chatOnce 执行单次 Ollama API 调用（不含重试）。
+// 标准 tools/tool_choice 与完整消息往返由 internal/llm/openai 负责。
 func (o *OllamaClient) chatOnce(ctx context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
-	msgs := make([]openai.ChatCompletionMessage, len(req.Messages))
-	for i, m := range req.Messages {
-		msgs[i] = openai.ChatCompletionMessage{
-			Role:    m.Role,
-			Content: m.Content,
-		}
-	}
-
-	maxTokens := o.maxTokens
-	if req.MaxTokens > 0 && req.MaxTokens < maxTokens {
-		maxTokens = req.MaxTokens
-	}
-
-	resp, err := o.client.CreateChatCompletion(ctx, openai.ChatCompletionRequest{
-		Model: o.model,
-		Messages: []openai.ChatCompletionMessage{
-			{Role: openai.ChatMessageRoleSystem, Content: msgs[0].Content},
-			{Role: openai.ChatMessageRoleUser, Content: msgs[1].Content},
-		},
-		MaxTokens: maxTokens,
-		ResponseFormat: &openai.ChatCompletionResponseFormat{
-			Type: openai.ChatCompletionResponseFormatTypeJSONObject,
-		},
-	})
+	response, err := o.provider.Complete(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("ollama: %w", err)
 	}
-	if len(resp.Choices) == 0 {
-		return nil, fmt.Errorf("ollama: empty response")
-	}
-
-	return &llm.ChatResponse{
-		Content: resp.Choices[0].Message.Content,
-		Usage: llm.TokenUsage{
-			PromptTokens:     resp.Usage.PromptTokens,
-			CompletionTokens: resp.Usage.CompletionTokens,
-			TotalTokens:      resp.Usage.TotalTokens,
-		},
-	}, nil
+	return response, nil
 }
 
 // ChatStream 返回流式 Ollama 响应 channel。
@@ -174,7 +155,7 @@ func (o *OllamaClient) ChatStream(ctx context.Context, req *llm.ChatRequest) (<-
 	msgs := make([]openai.ChatCompletionMessage, len(req.Messages))
 	for i, m := range req.Messages {
 		msgs[i] = openai.ChatCompletionMessage{
-			Role:    m.Role,
+			Role:    string(m.Role),
 			Content: m.Content,
 		}
 	}

@@ -11,21 +11,21 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	openai "github.com/sashabaranov/go-openai"
-	"github.com/sashabaranov/go-openai/jsonschema"
 
 	"github.com/goalos/goalos/internal/llm"
+	llmopenai "github.com/goalos/goalos/internal/llm/openai"
 )
 
 // CloudLLMClient 通过 OpenAI 兼容 API 调用云端 LLM。
 // 支持 OpenAI、Anthropic、百炼、OpenRouter 以及任何兼容 Provider。
-// 通过 go-openai SDK 统一封装，只需配置 BaseURL 即可切换 Provider。
+// 非流式使用 internal/llm/openai；旧 ChatStream 暂留 go-openai，尚未迁移。
 type CloudLLMClient struct {
 	model     string
-	client    *openai.Client
+	client    *openai.Client // 仅保留给尚未迁移的旧 ChatStream 入口
+	provider  *llmopenai.Client
 	baseURL   string
 	apiKey    string
 	maxTokens int
@@ -81,9 +81,19 @@ func newCloudLLMClientWithHTTP(cfg openai.ClientConfig, model, baseURL, apiKey s
 	if httpClient != nil {
 		cfg.HTTPClient = httpClient
 	}
+	seed := 42
 	return &CloudLLMClient{
-		model:     model,
-		client:    openai.NewClientWithConfig(cfg),
+		model:  model,
+		client: openai.NewClientWithConfig(cfg),
+		provider: llmopenai.NewClient(llmopenai.Config{
+			BaseURL:     cfg.BaseURL,
+			APIKey:      apiKey,
+			Model:       model,
+			MaxTokens:   maxTokens,
+			Temperature: llm.SafeTemperature(0.3),
+			Seed:        &seed,
+			HTTPClient:  cfg.HTTPClient,
+		}),
 		baseURL:   baseURL,
 		apiKey:    apiKey,
 		maxTokens: maxTokens,
@@ -97,28 +107,9 @@ func newCloudLLMClientWithHTTP(cfg openai.ClientConfig, model, baseURL, apiKey s
 // 3. 动态获取增加了不必要的失败点
 // 4. maxTokens 应由调用方根据业务需求和模型能力配置
 
-// planFunctionSchema 是 plan_goal 函数的 JSON Schema 定义。
-// 使用 go-openai 的 jsonschema 包从 PlanGoalParams 结构体自动生成。
-func planFunctionSchema() *jsonschema.Definition {
-	return llm.GeneratePlanSchema()
-}
-
-// planTool 返回 Function Calling 的 Tool 定义。
-// 使用 go-openai 原生类型 openai.Tool。
-func planTool() openai.Tool {
-	return openai.Tool{
-		Type: openai.ToolTypeFunction,
-		Function: &openai.FunctionDefinition{
-			Name:        "plan_goal",
-			Description: "将用户目标拆解为可执行任务图。每个节点指定 action_type 和 target。",
-			Parameters:  planFunctionSchema(),
-		},
-	}
-}
-
 // Chat 调用云端 LLM，使用 Function Calling 获取结构化 MissionGraph。
 // 实现 llm.Chat 接口。内置重试和错误分类。
-// 底层使用 go-openai 的 CreateChatCompletion 发送 HTTP 请求。
+// 非流式请求由 internal/llm/openai 发送。
 func (c *CloudLLMClient) Chat(ctx context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
 	goalID := ""
 	if ctx.Value("goalID") != nil {
@@ -134,167 +125,33 @@ func (c *CloudLLMClient) Chat(ctx context.Context, req *llm.ChatRequest) (*llm.C
 	if err != nil {
 		log.Printf("[TRACE] %s ├─ LLM.Chat ❌ %v", goalID, err)
 	} else {
-		log.Printf("[TRACE] %s ├─ LLM.Chat ✅ (%d chars)", goalID, len(result.Content))
+		log.Printf("[TRACE] %s ├─ LLM.Chat ✅ (%d chars, %d tool calls)", goalID, len(result.Content), len(result.ToolCalls))
 	}
 	return result, err
 }
 
 // chatOnce 执行单次 LLM API 调用（不含重试）。
-// 使用 go-openai 原生方法 CreateChatCompletion。
+// 非流式统一走新 adapter：调用方 Tools/ToolChoice 与完整消息历史不再被
+// 旧实现的硬编码 plan_goal + required 覆盖。
 func (c *CloudLLMClient) chatOnce(ctx context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
-	// 将 GoalOS 的 Message 转换为 go-openai 的 ChatCompletionMessage
-	msgs := make([]openai.ChatCompletionMessage, len(req.Messages))
-	for i, m := range req.Messages {
-		msgs[i] = openai.ChatCompletionMessage{
-			Role:    m.Role,
-			Content: m.Content,
-		}
-	}
-
-	maxTokens := c.maxTokens
-	if req.MaxTokens > 0 && req.MaxTokens < maxTokens {
-		maxTokens = req.MaxTokens
-	}
-
-	// R-724: Function Calling 兼容性——部分 Provider（如百炼 glm-5.1）不支持 tool_choice。
-	// 先尝试带 Tools 的请求；失败→降级为纯文本 prompt（无 Function Calling）。
-	// go-openai 原生支持 Tools 和 ToolChoice 参数。
-	result, err := c.tryChatWithTools(ctx, c.model, msgs, maxTokens)
+	response, err := c.provider.Complete(ctx, req)
 	if err != nil {
-		log.Printf("[CloudLLM] Function Calling failed (%v), falling back to plain text mode", err)
-		result, err = c.tryChatPlain(ctx, c.model, msgs, maxTokens)
-		if err != nil {
-			return nil, fmt.Errorf("cloud llm: %w", err)
-		}
+		return nil, fmt.Errorf("cloud llm: %w", err)
 	}
-	return result, nil
+	return response, nil
 }
 
-// tryChatWithTools 尝试带 Function Calling 的 Chat 请求。
-// 使用 go-openai 的 CreateChatCompletion 方法，传入 Tools 和 ToolChoice 参数。
-func (c *CloudLLMClient) tryChatWithTools(ctx context.Context, model string, msgs []openai.ChatCompletionMessage, maxTokens int) (*llm.ChatResponse, error) {
-	start := time.Now()
-	resp, err := c.client.CreateChatCompletion(ctx, openai.ChatCompletionRequest{
-		Model:       model,
-		Messages:    msgs,
-		MaxTokens:   maxTokens,
-		Temperature: llm.SafeTemperature(0.3),
-		Seed:        func() *int { s := 42; return &s }(),
-		Tools:       []openai.Tool{planTool()},
-		ToolChoice:  "required",
-	})
-	elapsed := time.Since(start)
-	if err != nil {
-		log.Printf("[CloudLLM] HTTP toolsCall FAILED after %v: %v", elapsed.Round(time.Millisecond), err)
-		return nil, err
-	}
-
-	// [FIXED] 增强日志：包含 response ID 用于外部监控交叉验证
-	log.Printf("[CloudLLM] HTTP toolsCall OK after %v: model=%s id=%s tokens=%d prompt=%d completion=%d",
-		elapsed.Round(time.Millisecond),
-		resp.Model,
-		resp.ID,
-		resp.Usage.TotalTokens,
-		resp.Usage.PromptTokens,
-		resp.Usage.CompletionTokens,
-	)
-
-	// [FIXED] 检测可疑响应（可能是 SDK Mock 或缓存命中）
-	if resp.ID == "" {
-		log.Printf("[CloudLLM] WARNING: response ID is empty — possible SDK mock response or cache hit")
-	}
-	if resp.Usage.TotalTokens == 0 {
-		log.Printf("[CloudLLM] WARNING: total tokens is 0 — possible SDK mock response")
-	}
-
-	return c.parseResponse(resp), nil
-}
-
-// tryChatPlain 纯文本模式（无 Function Calling）。R-724: Provider 兼容性降级。
-// 使用 go-openai 的 CreateChatCompletion 方法，不带 Tools 参数。
-func (c *CloudLLMClient) tryChatPlain(ctx context.Context, model string, msgs []openai.ChatCompletionMessage, maxTokens int) (*llm.ChatResponse, error) {
-	start := time.Now()
-	resp, err := c.client.CreateChatCompletion(ctx, openai.ChatCompletionRequest{
-		Model:       model,
-		Messages:    msgs,
-		MaxTokens:   maxTokens,
-		Temperature: llm.SafeTemperature(0.3),
-	})
-	elapsed := time.Since(start)
-	if err != nil {
-		log.Printf("[CloudLLM] HTTP plainCall FAILED after %v: %v", elapsed.Round(time.Millisecond), err)
-		return nil, err
-	}
-
-	log.Printf("[CloudLLM] HTTP plainCall OK after %v: model=%s id=%s tokens=%d prompt=%d completion=%d",
-		elapsed.Round(time.Millisecond),
-		resp.Model,
-		resp.ID,
-		resp.Usage.TotalTokens,
-		resp.Usage.PromptTokens,
-		resp.Usage.CompletionTokens,
-	)
-
-	if resp.ID == "" {
-		log.Printf("[CloudLLM] WARNING: response ID is empty — possible SDK mock response or cache hit")
-	}
-	if resp.Usage.TotalTokens == 0 {
-		log.Printf("[CloudLLM] WARNING: total tokens is 0 — possible SDK mock response")
-	}
-
-	content := resp.Choices[0].Message.Content
-	return &llm.ChatResponse{Content: content, Usage: llm.TokenUsage{
-		PromptTokens:     resp.Usage.PromptTokens,
-		CompletionTokens: resp.Usage.CompletionTokens,
-		TotalTokens:      resp.Usage.TotalTokens,
-	}}, nil
-}
-
-// parseResponse 解析 go-openai 的 Function Calling 响应为 GoalOS 的 ChatResponse。
-// go-openai 已经解析了 HTTP 响应，这里只需提取业务数据。
-func (c *CloudLLMClient) parseResponse(resp openai.ChatCompletionResponse) *llm.ChatResponse {
-	if len(resp.Choices) == 0 {
-		return &llm.ChatResponse{Content: ""}
-	}
-	msg := resp.Choices[0].Message
-	log.Printf("[CloudLLM] parseResponse: choices=%d toolCalls=%d contentLen=%d finishReason=%s",
-		len(resp.Choices), len(msg.ToolCalls), len(msg.Content), resp.Choices[0].FinishReason)
-	if len(msg.ToolCalls) > 0 {
-		log.Printf("[CloudLLM] ToolCall[0]: name=%s argsLen=%d args=%.200s",
-			msg.ToolCalls[0].Function.Name, len(msg.ToolCalls[0].Function.Arguments),
-			msg.ToolCalls[0].Function.Arguments)
-	}
-
-	response := &llm.ChatResponse{
-		Content: msg.Content,
-		Usage: llm.TokenUsage{
-			PromptTokens:     resp.Usage.PromptTokens,
-			CompletionTokens: resp.Usage.CompletionTokens,
-			TotalTokens:      resp.Usage.TotalTokens,
+// legacyStreamPlanTool 仅供尚未迁移的 ChatStream 使用。
+// 非流式请求必须使用调用方 req.Tools，不得再回退到这个硬编码工具。
+func legacyStreamPlanTool() openai.Tool {
+	return openai.Tool{
+		Type: openai.ToolTypeFunction,
+		Function: &openai.FunctionDefinition{
+			Name:        llm.PlanGoalToolName,
+			Description: "将用户目标拆解为可执行任务图。每个节点指定 action_type 和 target。",
+			Parameters:  llm.GeneratePlanSchema(),
 		},
 	}
-
-	if len(msg.ToolCalls) > 0 {
-		response.Content = msg.ToolCalls[0].Function.Arguments
-		response.ToolCalls = make([]llm.ToolCall, len(msg.ToolCalls))
-		for i, tc := range msg.ToolCalls {
-			response.ToolCalls[i] = llm.ToolCall{
-				Name:      tc.Function.Name,
-				Arguments: tc.Function.Arguments,
-			}
-		}
-	} else if msg.Content != "" {
-		// v0.1.0: 部分 LLM 不返回 ToolCalls，JSON 直接在 Content 中（可能含转义）
-		if idx := strings.Index(msg.Content, `{"nodes"`); idx >= 0 {
-			content := msg.Content[idx:]
-			if end := strings.LastIndex(content, "}"); end > 0 {
-				content = content[:end+1]
-			}
-			response.Content = content
-		}
-	}
-
-	return response
 }
 
 // ChatStream 返回流式 LLM 响应 channel。
@@ -304,7 +161,7 @@ func (c *CloudLLMClient) ChatStream(ctx context.Context, req *llm.ChatRequest) (
 	msgs := make([]openai.ChatCompletionMessage, len(req.Messages))
 	for i, m := range req.Messages {
 		msgs[i] = openai.ChatCompletionMessage{
-			Role:    m.Role,
+			Role:    string(m.Role),
 			Content: m.Content,
 		}
 	}
@@ -324,7 +181,7 @@ func (c *CloudLLMClient) ChatStream(ctx context.Context, req *llm.ChatRequest) (
 		Temperature: llm.SafeTemperature(0.3),
 		Seed:        func() *int { s := 42; return &s }(),
 		Stream:      true,
-		Tools:       []openai.Tool{planTool()},
+		Tools:       []openai.Tool{legacyStreamPlanTool()},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("cloud llm stream: %w", err)
@@ -351,6 +208,7 @@ func (c *CloudLLMClient) ChatStream(ctx context.Context, req *llm.ChatRequest) (
 				}
 				for _, tc := range delta.ToolCalls {
 					event.ToolCalls = append(event.ToolCalls, llm.ToolCall{
+						ID:        tc.ID,
 						Name:      tc.Function.Name,
 						Arguments: tc.Function.Arguments,
 					})

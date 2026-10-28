@@ -1,6 +1,10 @@
 package scheduler_test
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 
@@ -67,4 +71,54 @@ func main() { println(add(1, 2)) }`
 	}
 }
 
-func min(a, b int) int { if a < b { return a }; return b }
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func TestMultiLLMVerifier_ToolChoiceNoneDoesNotForcePlanGoal(t *testing.T) {
+	captured := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		captured <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-review-1","choices":[{"message":{"role":"assistant","content":"VERDICT: PASS\nCONFIDENCE: 0.99\nFINDINGS:\nSUMMARY: 无问题"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}`)
+	}))
+	t.Cleanup(server.Close)
+	verifier := scheduler.NewMultiLLMVerifier([]scheduler.ProviderClient{{
+		Name:  "local-compatible",
+		Model: "review-model",
+		Client: missionengine.NewCloudLLMClient(
+			server.URL, "test-key", "review-model", 4096,
+		),
+	}})
+
+	verdict, err := verifier.Verify("package example", "action-tool-choice-none")
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if len(verdict.Votes) != 1 || verdict.Votes[0].Vote != "PASS" {
+		t.Errorf("纯文本 PASS 投票被误改: %+v", verdict)
+	}
+	var payload struct {
+		Tools []struct {
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tools"`
+		ToolChoice string `json:"tool_choice"`
+	}
+	if err := json.Unmarshal(<-captured, &payload); err != nil {
+		t.Fatalf("解析 MultiLLM wire 请求: %v", err)
+	}
+	if payload.ToolChoice != "none" {
+		t.Errorf("MultiLLM 的 ToolChoice none 未到达 wire: %q", payload.ToolChoice)
+	}
+	for _, tool := range payload.Tools {
+		if tool.Function.Name == "plan_goal" {
+			t.Errorf("投票请求不得被强制注入 plan_goal: %+v", payload.Tools)
+		}
+	}
+}
