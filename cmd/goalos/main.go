@@ -91,7 +91,7 @@ func main() {
 
 	cfg, err := config.Load(home + "/" + defaultConfigPath)
 	if err != nil {
-		cfg = config.Default()
+		log.Fatalf("[Daemon] 配置加载/校验失败，禁止回退默认配置继续启动: %v", err)
 	}
 	log.Printf("[Daemon] Step 2: config loaded (port=%d)", cfg.Daemon.Port)
 
