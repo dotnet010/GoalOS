@@ -1,0 +1,108 @@
+schema: goalos.llm-round10-evidence-manifest/v1
+date: "2026-10-28"
+branch: fix/20261028-round10-wip-checkpoint
+base_commit: adf4f4399f80465649759f91549a1aff31314abb
+code_checkpoints:
+  llm_adapter_faux: f0876eb9f0f96d67f61dfc1c4005a8a20eb326ce
+  config: d3af19d2b3c55a50849e6de4a150800eacfbc53c
+raw_llm_exchanges_committed: false
+evidence_directories_committed: false
+artifacts:
+  - id: offline-replay-summary
+    path: 开发文档/证据/round10-offline-replay-v2-20261028/replay-summary.json
+    sha256: c63ba1abd5cf8cb68dce8763f8e02fe0dd78aa7399e724e792aff7dca26e3e6c
+  - id: offline-replay-new-protocol
+    path: 开发文档/证据/round10-offline-replay-v2-20261028/new-protocol-results.json
+    sha256: 109f54be713cb8e0c6403e74a37ad5f2dac0c72b608e987b6d72dfab1c4978a4
+  - id: offline-replay-old-content
+    path: 开发文档/证据/round10-offline-replay-v2-20261028/old-content-results.json
+    sha256: 0cb3f2bbac360a044bea0edbdb560e8227662edf71172b929c1bd2ec48958103
+  - id: candidate-a-summary
+    path: 开发文档/证据/round10-candidate-a/20261028T113747.486459200Z-b6ba94596fb1/evidence/probe-summary.json
+    sha256: 0497b822b7373b988d5fe642c6b30e11fc23cb33563f8e8cdf85643b1b8389d7
+  - id: candidate-a-pack-manifest
+    path: 开发文档/证据/round10-candidate-a/20261028T113747.486459200Z-b6ba94596fb1/evidence/manifest.sha256
+    sha256: 2f5fb755ce2507ac57210b94c212291b3e8a1235df4e5ecc4a49ec3aa23b0c85
+  - id: candidate-b-summary
+    path: 开发文档/证据/round10-candidate-b/20261028T115557.229605700Z-da220b2dbe13/evidence/probe-summary.json
+    sha256: 7bddef31a43d5895d665b8dce3ecb0ec660f28e1531f1a47b4c09e5cd08ac54a
+  - id: candidate-b-pack-manifest
+    path: 开发文档/证据/round10-candidate-b/20261028T115557.229605700Z-da220b2dbe13/evidence/manifest.sha256
+    sha256: 3479e87ba1e5290c1b87047fe0d1e4ef2d56c971711c612b29f4cc8750afd764
+  - id: candidate-c-r2-summary
+    path: 开发文档/证据/round10-candidate-c-r2/20261028T123039.147579200Z-5d0a43fbf3cd/evidence/probe-summary.json
+    sha256: 0c2ebdf93bff6e408001cd1d2d0b7136d1352e1e628329e0b58fb7f10c825414
+  - id: candidate-c-r2-pack-manifest
+    path: 开发文档/证据/round10-candidate-c-r2/20261028T123039.147579200Z-5d0a43fbf3cd/evidence/manifest.sha256
+    sha256: bcb2f0216c7fda61078d6bb000ecb28a98fb2510266ce674864f366e94e96364
+  - id: align-production-a-summary
+    path: 开发文档/证据/round10-align-production-a/20261028T125625.847482800Z-8d8eadf30d0d/evidence/probe-summary.json
+    sha256: 27cfe3002e0bf623edf752eebde110005ee804dda56ac9be10cbeb63bc6d2010
+  - id: align-production-a-pack-manifest
+    path: 开发文档/证据/round10-align-production-a/20261028T125625.847482800Z-8d8eadf30d0d/evidence/manifest.sha256
+    sha256: 2bc76b93fff667b2135315d6aac034ac457a8198e761af736faccee73d199311
+  - id: plan-production-summary
+    path: 开发文档/证据/round10-plan-production/20261028T142306.706598900Z-692ae8ef0538/evidence/probe-summary.json
+    sha256: d832fb5444ef21f6f1df2004fa739870f2f7e92bf9432465f15df9c2facf5621
+  - id: plan-production-results
+    path: 开发文档/证据/round10-plan-production/20261028T142306.706598900Z-692ae8ef0538/evidence/probe-results.json
+    sha256: ed43a2ab0c0da8229cd612a3823f99de9d8561f95888c746c70e4ec7fc3b474a
+  - id: plan-production-pack-manifest
+    path: 开发文档/证据/round10-plan-production/20261028T142306.706598900Z-692ae8ef0538/evidence/manifest.sha256
+    sha256: 3fd1d30ea2b6eaecfe3684f1f1914c98438ad8c7e5dea3e3b79ddbc78bbdb17b
+  - id: final-fixed-llm-log
+    path: 开发文档/证据/round10-checks-20261028/final-fixed-llm.log
+    sha256: 041d3b3c01ad3da59cdd46746f9a5d1564ee8dc20782a86a68d7ce82c345d418
+  - id: final-fixed-missionengine-log
+    path: 开发文档/证据/round10-checks-20261028/final-fixed-missionengine.log
+    sha256: 4becdd3cd62ec67976bb13eceec66135797d29af68d8a120d1eba5d63b1df00a
+  - id: final-fixed-scheduler-log
+    path: 开发文档/证据/round10-checks-20261028/final-fixed-scheduler.log
+    sha256: 421a0f2dd8470431bf07ac6ac082059a13c36b0d57477d1c282800e9cfe66aa0
+  - id: final-fixed-config-log
+    path: 开发文档/证据/round10-checks-20261028/final-fixed-config.log
+    sha256: 6b546c2fa7734ec0e7ec379fd2f68659d3734830f920638d18ca891bfbfaa54b
+  - id: completed-pack-manifest-verification
+    path: 开发文档/证据/round10-checks-20261028/final-pack-manifest-verify.log
+    sha256: 3f6680c18f1aa8a518b1921c5869fa66ff4b9603671b9bcde1226a8ab5b30720
+  - id: staged-secret-scan
+    path: 开发文档/证据/round10-checks-20261028/checkpoint-staged-secret-scan.json
+    sha256: eda7d2b3f65b0afbdff9f2473024a7298a66e82234d1ce6e3ca8d81371855652
+  - id: staged-code-snapshot-tree
+    path: 开发文档/证据/round10-checks-20261028/checkpoint-code-snapshot-tree.txt
+    sha256: ef13f39933315c03a1a12585c0e4f4fd1e9a2e8a3ce01f01a1cd6eb3ce3b320e
+  - id: snapshot-llm-log
+    path: 开发文档/证据/round10-checks-20261028/checkpoint-snapshot-llm.log
+    sha256: ea566c3cc99a97bb690c3b5a4e6079d8333347d2b04d6d17341d753a5488226e
+  - id: snapshot-missionengine-log
+    path: 开发文档/证据/round10-checks-20261028/checkpoint-snapshot-missionengine.log
+    sha256: c82bf9e2f46cf9afdf4c72b16738c973b2ec21fa6ca72c396fe30c40a8ca22c2
+  - id: snapshot-scheduler-log
+    path: 开发文档/证据/round10-checks-20261028/checkpoint-snapshot-scheduler.log
+    sha256: d60294ae7658e971cd7fc34827a9474874256a5362b731145b6acf5a0c39f96a
+  - id: snapshot-config-log
+    path: 开发文档/证据/round10-checks-20261028/checkpoint-snapshot-config.log
+    sha256: 8962677fa3f50ed2ee2712463cb73fb15ec51dba4992caba7b8bf79fd1eba9e8
+  - id: snapshot-cmd-compile-log
+    path: 开发文档/证据/round10-checks-20261028/checkpoint-snapshot-cmd-compile.log
+    sha256: 7452d7c12d159f1e7f5d04807072a841eaef790f5a37869b95f86d17c3c9e11a
+worktree_only:
+  reason: GIT-RULES 规则5不允许提交 test/；其余文件依赖未纳入的既有WIP或属于其他负责人范围。
+  paths:
+    - test/ignition_driver_test.go
+    - test/faux_evidence_test.go
+    - test/preflight_test.go
+    - test/ignitionkit/
+    - test/semanticwal/
+    - internal/missionengine/alignanalyze_production_live_test.go
+    - internal/missionengine/alignanalyze_candidate_live_test.go
+    - internal/missionengine/alignanalyze_ollama_live_test.go
+    - internal/missionengine/plangoal_production_live_test.go
+    - internal/missionengine/a10_analyze_timeout_test.go
+    - internal/missionengine/completion_criteria_contract_test.go
+known_red_and_limits:
+  plan_production: 7/20；13次5分钟硬超时；Wilson95=[0.181192,0.567146]；未达到20/20。
+  align_production: 20/20；coerced=0；仅本地Ollama qwen3.8。
+  cloud_providers: 未验证。
+  full_ci: 未在本轮重跑；不得宣称全仓CI/race/vettool全绿。
+  engine_handoff: H-a/H-b/B/S2/Check/S3仍交负责人；未修改其生产代码，未重跑十分钟点火。
