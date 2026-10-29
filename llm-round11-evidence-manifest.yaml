@@ -1,0 +1,84 @@
+schema: goalos.llm-round11-evidence-manifest/v1
+date: "2026-10-29"
+branch: fix/20261028-round10-wip-checkpoint
+base_commit: 41c96d51321e34d671d2137f07fda9c60d23ef8b
+raw_llm_exchanges_committed: false
+evidence_directories_committed: false
+artifacts:
+  - id: stream-preregistration
+    path: 开发文档/证据/round11-handoff-20261029/流式诊断预登记.md
+    sha256: 30c40c52c8da58217aee9f1cdd51828a7440a58a21222b4db9969ec05c7c12b4
+  - id: plan-forensics-analysis
+    path: 开发文档/证据/round11-plan-forensics-20261029/analysis.json
+    sha256: fd4cfffc6bba87230285061c92061d51df3a0ac8bc586de8df734209dbf1355e
+  - id: plan-production-timeline
+    path: 开发文档/证据/round11-plan-forensics-20261029/timeline.json
+    sha256: 2d9fdc6c796e9c836fafdb95638d46c8d331eca3878fbc29c5780d706ac1503d
+  - id: plan-production-server-requests
+    path: 开发文档/证据/round11-plan-forensics-20261029/server-plan-requests.json
+    sha256: e32e483ca61cceda121920d3f1116e21ec872e4ee8b35a3c09a593d3c4201117
+  - id: stream-pack-summary
+    path: 开发文档/证据/round11-plan-stream-diagnostic/20261029T030116.330379600Z-2050e70523b0/evidence/probe-summary.json
+    sha256: b3f25716e51df8a7ac2719e7e840167788d3c1bbe2dabf82f73f6bd0d64d3b90
+  - id: stream-pack-results
+    path: 开发文档/证据/round11-plan-stream-diagnostic/20261029T030116.330379600Z-2050e70523b0/evidence/probe-results.json
+    sha256: 9c8555fafff38fea701aee4407190fdee9cdaf1d0c647621963ba8164391ae94
+  - id: stream-pack-manifest
+    path: 开发文档/证据/round11-plan-stream-diagnostic/20261029T030116.330379600Z-2050e70523b0/evidence/manifest.sha256
+    sha256: 7fdc08a8701c12824880acc8cf4e357359c3292211fc245940ad739929ce9a31
+  - id: stream-analysis
+    path: 开发文档/证据/round11-plan-forensics-20261029/stream-analysis.json
+    sha256: f4639e4246c1f0a1e0e99359690eff28ad7a64f91a051f54b98de756f6b693f7
+  - id: stream-server-requests
+    path: 开发文档/证据/round11-plan-forensics-20261029/stream-server-requests.json
+    sha256: 5d25f9f67d24d633fcdee0ea097cbda3daea1b4b488bb0dfa3f9aa99a9ceec7b
+  - id: stream-evidence-verification
+    path: 开发文档/证据/round11-plan-forensics-20261029/stream-evidence-verification.json
+    sha256: e41699900c5d040166e9288687227b5eb09db9ee1dec8a44233ce43aa560f45b
+  - id: stream-console
+    path: 开发文档/证据/round11-handoff-20261029/stream-diagnostic-console.log
+    sha256: 7b055698133b99e9de07be8f5187d3f6e079f4d3ec4d921c86d35d37cb650215
+  - id: stream-exit-code
+    path: 开发文档/证据/round11-handoff-20261029/stream-diagnostic.exitcode
+    sha256: 9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa
+  - id: i-mitigation-preregistration
+    path: 开发文档/证据/round11-handoff-20261029/I类缓解候选预登记-未执行.md
+    sha256: 395a622c732c2f7338ce26d054c8b46aba5defd2e17d8e68554aad91164c5b9f
+  - id: cloud-requirements-not-run
+    path: 开发文档/证据/round11-handoff-20261029/云端验证需求-未执行.md
+    sha256: 9725bfab5899de6829ec60b73efc5e3e83a8faba067511536b1c8579f9eccdc0
+  - id: worktree-classification
+    path: 开发文档/证据/round11-handoff-20261029/worktree-classification.md
+    sha256: 62003795f0d12357ff447e9aafe218a6dc9a509cb56a8349fe1e8133842938cf
+  - id: worktree-classification-json
+    path: 开发文档/证据/round11-handoff-20261029/worktree-classification.json
+    sha256: 809967d8b130a21c6f157626a712936623405c122fcd5d8a7659f0ba4a543a26
+  - id: forensics-builder
+    path: 开发文档/证据/round11-handoff-20261029/build_plan_forensics.py
+    sha256: d2b6c34dfedbbe000f01da0951735376bb78ea1e1891b0036f7cdb434d0104f8
+  - id: stream-analyzer
+    path: 开发文档/证据/round11-handoff-20261029/analyze_stream_diagnostic.py
+    sha256: 161ce95f8c7e23569dcafc4c605dc24584e216477c34b62ae76d2640caab0754
+  - id: worktree-classifier
+    path: 开发文档/证据/round11-handoff-20261029/classify_worktree.py
+    sha256: 25d42bbc82d1916bce1811f12b74dc038060ebb4b3cb38906e514767a46bf6c4
+worktree_only:
+  reason: GIT-RULES 规则5不允许提交 test/；live驱动依赖未入库的test/ignitionkit，孤立提交会破坏干净快照。
+  paths:
+    - test/ignition_driver_test.go
+    - test/faux_evidence_test.go
+    - test/preflight_test.go
+    - test/ignitionkit/
+    - test/semanticwal/
+    - internal/missionengine/alignanalyze_production_live_test.go
+    - internal/missionengine/alignanalyze_candidate_live_test.go
+    - internal/missionengine/alignanalyze_ollama_live_test.go
+    - internal/missionengine/plangoal_production_live_test.go
+    - internal/missionengine/plangoal_stream_diagnostic_live_test.go
+known_red_and_limits:
+  plan_diagnostic: I=6，非S；6/6 idle_timeout；0有效tool call；不批准生产流式实现。
+  plan_production_r10: 可用性7/20；条件有效性7/7；13次仅作300秒右删失；失败按目标成簇。
+  mitigation: I类候选仅预登记，未执行N=15/N=60。
+  cloud_providers: 未验证；未寻找或使用凭据。
+  full_ci: 未在本轮重跑；不得宣称全仓CI/race/vettool全绿。
+  engine_handoff: H-a/H-b/B/S2/Check/S3仍交负责人；未修改其生产代码，未重跑十分钟点火。
