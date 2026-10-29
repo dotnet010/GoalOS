@@ -23,6 +23,7 @@ package test
 // 端点可达却仍失败 ⇒ **红**（那是真实缺陷，不是环境问题）。
 
 import (
+	"context"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -44,6 +45,7 @@ import (
 	"github.com/goalos/goalos/internal/scheduler"
 	"github.com/goalos/goalos/internal/statestore"
 	"github.com/goalos/goalos/pkg/events"
+	"github.com/goalos/goalos/test/ignitionkit"
 )
 
 // ignitionModel —— 2026-09-14 由 "qwen3.5-27b-1m" 改为 "qwen3.8"。
@@ -103,6 +105,9 @@ func TestIgnition_Gate_NotDeleted(t *testing.T) {
 			"点火测试将进入默认回归并在 Windows 恒红，回归信号被污染（PM 2026-09-14 指令）", n)
 	}
 }
+
+const ignitionEvidenceChildEnv = "GOALOS_IGNITION_EVIDENCE_CHILD"
+
 func TestIgnition_SixCriteria(t *testing.T) {
 	// ── 前置⓪：默认 **不** 被 `go test ./...` 执行（车道专用）──────────────────
 	// 本测试会**真实调用 LLM**（单次可达数十分钟级），且**在 Windows 上恒红**
@@ -135,7 +140,80 @@ func TestIgnition_SixCriteria(t *testing.T) {
 		t.Skipf("插件目录不可用（%s，err=%v）——需先 `make build-plugins`", pluginsDir, derr)
 	}
 
-	home := t.TempDir()
+	root, err := ignitionkit.DefaultRoot()
+	if err != nil {
+		t.Fatalf("ERROR: 真实点火证据根目录: %v", err)
+	}
+	p, err := ignitionkit.Create(root, "real-ignition", "goal_ignition_001")
+	if err != nil {
+		t.Fatalf("ERROR: 创建真实点火证据包: %v", err)
+	}
+	t.Logf("真实点火证据目录：%s", p.RunDir)
+	ignitionkit.RequireOllamaHealthy(t, p, ignitionkit.LiveHealthConfig{BaseURL: ignitionBaseURL, Model: ignitionModel})
+	seal := func() {
+		if err := p.RunSemanticWAL(); err != nil {
+			t.Errorf("ERROR: semanticwal 无法运行，本次真实点火证据无效: %v", err)
+			return
+		}
+		if err := p.Seal(); err != nil {
+			t.Errorf("ERROR: 真实点火证据封存失败，本次运行无效: %v", err)
+		}
+	}
+	runTimeout := 60 * time.Minute
+	if v := os.Getenv("GOALOS_IGNITION_RUN_TIMEOUT"); v != "" {
+		d, derr := time.ParseDuration(v)
+		if derr != nil {
+			seal()
+			t.Fatalf("ERROR: GOALOS_IGNITION_RUN_TIMEOUT 非法: %v", derr)
+		}
+		runTimeout = d
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
+	defer cancel()
+	child, runErr := p.RunChild(ctx, "TestIgnitionEvidenceChild", ignitionEvidenceChildEnv+"=1")
+	if runErr != nil {
+		seal()
+		t.Errorf("ERROR: 真实点火运行/证据采集失败，本次运行无效: %v", runErr)
+		return
+	}
+	report, criteriaErr := evaluateOriginalCriteria(t, p)
+	seal()
+	if child.ExitCode != 0 {
+		t.Errorf("真实点子测试数字退出码=%d（stdout/stderr 已归档）", child.ExitCode)
+	}
+	if criteriaErr != nil {
+		t.Errorf("ERROR: 原六断言判据执行/归档失败，本次运行无效: %v", criteriaErr)
+		return
+	}
+	if err := report.Require(1, 2, 3, 4, 5, 6); err != nil {
+		t.Errorf("**点火六条断言未全部通过**：%v", err)
+	}
+}
+
+// TestIgnitionEvidenceChild 在独立进程中运行真实 LLM 与生产执行链。
+// 父进程负责数字退出码、稳定 WAL/state 归档和原六断言，不把证据寿命绑定 t.TempDir。
+func TestIgnitionEvidenceChild(t *testing.T) {
+	if os.Getenv(ignitionEvidenceChildEnv) != "1" {
+		t.Skip("真实点子进程仅由 TestIgnition_SixCriteria 包装启动")
+	}
+	p, err := ignitionkit.Open(os.Getenv(ignitionkit.RunDirEnv))
+	if err != nil {
+		t.Fatalf("ERROR: 打开真实点火证据包: %v", err)
+	}
+	if !p.LiveHealthPassed() {
+		t.Fatal("ERROR: 真实点子进程缺已通过的 live 健康门，禁止发出业务请求")
+	}
+	t.Setenv("HOME", p.WorkHome())
+	t.Setenv("USERPROFILE", p.WorkHome())
+	if err := os.MkdirAll(filepath.Join(p.WorkHome(), ".goalos", "logs"), 0o700); err != nil {
+		t.Fatalf("ERROR: 创建真实点火隔离审计目录: %v", err)
+	}
+	pluginsDir := os.Getenv("GOALOS_PLUGINS_DIR")
+	if pluginsDir == "" {
+		t.Fatal("ERROR: 子进程缺显式 GOALOS_PLUGINS_DIR")
+	}
+
+	home := p.WorkHome()
 	eventsDir := filepath.Join(home, "events")
 	bus := eventbus.New()
 	store := statestore.New(eventsDir)
@@ -155,7 +233,10 @@ func TestIgnition_SixCriteria(t *testing.T) {
 
 	// 图产出侧：与 main.go:319-330 的 ollama 分支同路径 + main.go:360 的超时注入
 	ollama := missionengine.NewOllamaClient(ignitionModel, ignitionBaseURL, 8192)
-	goalAgent := missionengine.NewGoalAgentWithBus(ollama, bus)
+	wireRecorder := ignitionkit.NewWireRecorder(p)
+	ollama.SetExchangeObserver(wireRecorder.Record)
+	recorder := ignitionkit.NewLLMRecorder(p, ollama)
+	goalAgent := missionengine.NewGoalAgentWithBus(recorder, bus)
 	// `plan_timeout`（`config.go:124`，缺省 **600s**）——**本机模型为 thinking 模型，
 	// 单次 Align+Analyze 远超 600s**（实测载荷：`LLM 调用失败: 重试等待被取消: context deadline exceeded`）
 	// ⇒ 驱动按窗口同量级注入，可由 `GOALOS_IGNITION_PLAN_TIMEOUT` 覆盖。
@@ -194,7 +275,7 @@ func TestIgnition_SixCriteria(t *testing.T) {
 		t.Logf("插件发现：%d 个", n)
 	}
 
-	const goalID = "goal_ignition_001"
+	goalID := p.GoalID
 	bus.Publish(events.NewEvent(events.TypeGoalCreated, goalID, "daemon").WithPayload(map[string]interface{}{
 		"title":       "用 shell 在 /tmp 创建 hello.txt 内容 Hello World",
 		"description": "点火验收目标",
@@ -220,22 +301,11 @@ func TestIgnition_SixCriteria(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	// ── 真跑脚本（不在 Go 里重写判据）────────────────────────────────────
-	bashPath, bashErr := resolveVerifiedBash()
-	if bashErr != nil {
-		t.Skipf("%v", bashErr)
-	}
-	t.Logf("点火脚本解释器 = %s（**已过功能性探测**，非仅 LookPath 命中）", bashPath)
-	cmd := exec.Command(bashPath, filepath.Join("e2e", "ignition_test.sh"))
-	cmd.Env = append(os.Environ(),
-		"GOALOS_HOME="+home,
-		"GOAL_ID="+goalID,
-		"GOALOS_IGNITION_ENABLED=1",
-	)
-	out, err := cmd.CombinedOutput()
-	t.Logf("=== ignition_test.sh 输出 ===\n%s", string(out))
-	if err != nil {
-		t.Errorf("**点火六条断言未全部通过**（exit=%v）—— 逐条结果见上", err)
+	// 子进程在此结束；父进程随后复制稳定 WAL/state，并对归档目录执行原六断言。
+	if st, lerr := store.LoadState(goalID); lerr == nil {
+		t.Logf("真实点火观察窗口结束：internal_state=%q", st.InternalState)
+	} else {
+		t.Logf("真实点火观察窗口结束，状态不可读：%v", lerr)
 	}
 }
 

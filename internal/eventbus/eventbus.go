@@ -53,6 +53,23 @@ type EventBus struct {
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup     // 等待异步 workers 完成
 	shutdownOnce sync.Once          // 确保 Shutdown 只执行一次（v0.2.0 audit fix）
+
+	// ── WAL 落盘钩子（2026-09-11 PM 指令「彻查并恢复事件溯源底座」）──
+	// 不变量：**真相先于投影**——events.jsonl append → fsync → 才允许分发。
+	// 事故史：statestore.Store.Append 全库零调用，事件只进内存总线、从不落盘；
+	// 而 statestore/recovery.go 的崩溃恢复以 events.jsonl 为回放源 → WAL 恒空，
+	// 事件溯源（Source of Truth）名存实亡。
+	// 契约：persist 返回 error 时**不分发**（fail-closed——落盘失败的投影会使
+	// WAL 与状态分叉，令恢复不可信）。GoalID 为空的事件（系统级）不落盘。
+	persister func(events.Event) error
+}
+
+// SetPersister 注册 WAL 落盘钩子（真相先于投影）。
+// 应在 daemon 启动早期调用；未注册时 Publish 行为不变（向后兼容——测试/独立组件不需 WAL）。
+func (eb *EventBus) SetPersister(fn func(events.Event) error) {
+	eb.mu.Lock()
+	eb.persister = fn
+	eb.mu.Unlock()
 }
 
 // asyncPayload 是异步投递的载荷。
@@ -200,7 +217,20 @@ func (eb *EventBus) Publish(evt events.Event) {
 	subs := make([]subscription, len(eb.subs[evt.Type]))
 	copy(subs, eb.subs[evt.Type])
 	allowedRoles := eb.acl[evt.Type]
+	persister := eb.persister
 	eb.mu.RUnlock()
+
+	// ── WAL 落盘（真相先于投影——2026-09-11 PM 指令）──
+	// 必须在任何订阅者（=投影）之前完成 append+fsync；失败=不分发（fail-closed）。
+	// 依据：statestore 文档「events.jsonl append-only。Source of Truth。fsync 保证持久性」
+	//       + B15 TPC「投影不可先于真相落盘」。
+	if persister != nil && evt.GoalID != "" {
+		if err := persister(evt); err != nil {
+			log.Printf("[EventBus] CRITICAL: WAL persist failed for %s (goal=%s): %v — event NOT dispatched (fail-closed: 投影不得先于真相落盘)",
+				evt.Type, evt.GoalID, err)
+			return
+		}
+	}
 
 	// 分离同步和异步订阅者
 	var syncSubs, asyncSubs []subscription

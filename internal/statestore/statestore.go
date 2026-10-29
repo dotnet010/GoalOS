@@ -12,10 +12,10 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -67,13 +67,18 @@ type Store struct {
 	eventCount  int        // v0.1.0 R-372: 每 N=100 触发快照
 	snapshotFn  func(goalID string) // v0.1.0: 快照回调
 	// 三层防线状态（R-1037/R-1041）：
-	globalSeq   int64      // 防线二：全局单调递增序号（WAL 写入器分配）
-	prevHash    [32]byte   // 防线三：上一条目 SHA-256（genesis=全零 32B）
+	globalSeq int64 // 防线二：全局单调递增序号（WAL 写入器分配）
+	// 防线三：**单目标（per-goal）** 链头 —— key=goalID，value=该 Goal 末条 JSON 的 SHA-256。
+	// S1-4（2026-09-11）：原为单一全局 prevHash，而文件按 Goal 分开 ⇒ 单文件内的链指向
+	// **别的文件**的上一行 ⇒ 单文件链构造性不可验证。改 per-goal 后每个文件自洽可验。
+	prevHashByGoal map[string][32]byte
+	// S1-3（2026-09-12）：写侧状态是否已从既有 WAL 再水化。进程内标志——重启即 false。
+	bootstrapped bool
 }
 
 // New 创建一个 Store。
 func New(baseDir string) *Store {
-	return &Store{baseDir: baseDir}
+	return &Store{baseDir: baseDir, prevHashByGoal: make(map[string][32]byte)}
 }
 
 // SetSnapshotCallback 设置快照回调（v0.1.0 R-372: N=100 定期快照）。
@@ -88,6 +93,13 @@ func (s *Store) SetSnapshotCallback(fn func(goalID string)) { s.snapshotFn = fn 
 // 快照"标志，锁释放后再调用 snapshotFn。触发条件数值不变（每 N=100 事件）。
 func (s *Store) Append(goalID string, evt events.Event) error {
 	s.mu.Lock()
+
+	// S1-3：写侧再水化——**必须在分配 seq / 取链头之前**，否则重启后首条会拿到
+	// seq=1 + genesis（见 bootstrap 注释）。幂等；失败即 fail-closed 拒绝写入。
+	if err := s.ensureBootstrapped(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 
 	dir := filepath.Join(s.baseDir, goalID)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -105,38 +117,32 @@ func (s *Store) Append(goalID string, evt events.Event) error {
 		return fmt.Errorf("statestore: 打开 events.jsonl 失败: %w", err)
 	}
 
-	// 三层完整性防线写入（R-1037/R-1041/R-1393/R-1373）：
-	// 防线二：seq 单调性——global_seq 递增（WAL 写入器唯一分配，发布方不设 Seq）
-	s.globalSeq++
-	evt.Seq = int(s.globalSeq)
-	// 防线三：hash chain——prev_hash=上一条目 SHA-256（genesis=全零 32B hex）
-	if s.globalSeq == 1 {
-		evt.PrevHash = "0000000000000000000000000000000000000000000000000000000000000000" // genesis
+	// ── 提交点后移（S1-5 · 05 §3.19.2「Commit Point = WAL append+fsync」）──
+	// 旧实现把 globalSeq++ / prevHash 推进放在 Write/Sync **之前** ⇒ 写失败时节拍已跳、
+	// 链头已指向**从未落盘的哈希**（提交点被提前声明）。新实现：先算候选值，
+	// 写入 + fsync **均成功之后**才提交节拍与链头。
+
+	// 防线二：seq 全局唯一分配（R-1373 不变——发布方不设 Seq）
+	nextSeq := s.globalSeq + 1
+	evt.Seq = int(nextSeq)
+
+	// 防线三：hash chain —— **单目标**链（S1-4）。该 Goal 无前驱 ⇒ genesis。
+	if prev, ok := s.prevHashByGoal[goalID]; ok {
+		evt.PrevHash = hex.EncodeToString(prev[:])
 	} else {
-		evt.PrevHash = fmt.Sprintf("%x", s.prevHash)
+		evt.PrevHash = GenesisHash
 	}
-	// 重新序列化（含 seq+prev_hash）——唯一一次 Marshal（R-1453：删除第一次 Marshal）
-	var data []byte
-	data, err = json.Marshal(evt)
+
+	data, err := json.Marshal(evt)
 	if err != nil {
 		f.Close()
 		s.mu.Unlock()
 		return fmt.Errorf("statestore: 编码事件失败: %w", err)
 	}
-	// 防线一：CRC32 条目级校验和（计算输入=即将写入的确切字节——JSON 部分，R-1453）
-	crc := crc32.ChecksumIEEE(data)
-	// 防线三：prevHash 暂存（\n 前——R-1453 可读性修正）
-	s.prevHash = sha256.Sum256(data)
-	// WAL 行 envelope 格式（R-1453）：<json>\t<crc32_hex>\t<format_version>\n
-	// format_version="1"——未来追加逐行字段的兼容锚点+区分"旧格式无 CRC 行"的唯一依据
-	line := append(data, '\t')
-	line = append(line, []byte(fmt.Sprintf("%08x", crc))...)
-	line = append(line, '\t')
-	line = append(line, '1')
-	line = append(line, '\n')
-	data = line
+	// 防线一：CRC32 在 FormatWALLine 内计算（计算输入=JSON 部分确切字节，R-1453）
+	line := append(FormatWALLine(data), '\n')
 
-	if _, err := f.Write(data); err != nil {
+	if _, err := f.Write(line); err != nil {
 		f.Close()
 		s.mu.Unlock()
 		return fmt.Errorf("statestore: 写入事件失败: %w", err)
@@ -147,6 +153,10 @@ func (s *Store) Append(goalID string, evt events.Event) error {
 		return fmt.Errorf("statestore: fsync 失败: %w", err)
 	}
 	f.Close()
+
+	// ── 提交点：append + fsync 均成功，此刻才提交（S1-5）──
+	s.globalSeq = nextSeq
+	s.prevHashByGoal[goalID] = sha256.Sum256(data)
 
 	s.eventCount++
 	// v0.1.0 R-372: 每 N=100 事件触发快照（阈值不变）。
@@ -176,25 +186,31 @@ func (s *Store) Replay(goalID string, fromSeq int) ([]json.RawMessage, error) {
 
 	var events []json.RawMessage
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	lineNo := 0
 	for scanner.Scan() {
-		// R-1453 envelope 格式解析：<json>\t<crc32_hex>\t<format_version>\n
-		// 读取方契约：先按 \t 拆分取 JSON 部分（seq 过滤+Unmarshal 用），
-		// 完整行（含 \t 后缀）保留用于 hash chain 验证
+		lineNo++
 		line := scanner.Bytes()
-		jsonPart := line
-		if idx := bytes.IndexByte(line, '\t'); idx >= 0 {
-			jsonPart = line[:idx]
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue // 容忍尾部空行
 		}
-		// 按 seq 过滤
+		// S1-1（2026-09-11 重写）：走 ParseWALLine 取 **JSON 部分**。
+		// 旧实现把 `full`（含 `\t<crc32>\t<ver>` 后缀的**整行**）交付下游——
+		// recovery.go:78 对其 json.Unmarshal 必报 "invalid character '\\t' after
+		// top-level value" ⇒ 走 continue ⇒ **全部事件被静默丢弃**，而
+		// recovery.go:71 仍上报 EventsReplayed=len(evts)（读了几行报几条，实应用 0 条）。
+		rec, perr := ParseWALLine(line, lineNo)
+		if perr != nil {
+			// fail-closed：格式损坏**不得**静默跳过（continue 即静默丢弃之源）。
+			return nil, fmt.Errorf("%s: %w", path, perr)
+		}
 		var evt struct{ Seq int `json:"seq"` }
-		if err := json.Unmarshal(jsonPart, &evt); err != nil {
-			continue // 非 JSON 行跳过（容错——旧格式兼容）
+		if err := json.Unmarshal(rec.JSON, &evt); err != nil {
+			return nil, fmt.Errorf("%w: %s 第 %d 行 JSON 解析失败: %v", ErrWALCorrupt, path, lineNo, err)
 		}
 		if evt.Seq > fromSeq {
-			// 复制字节——scanner.Bytes() 是临时缓冲区（完整行含 envelope 后缀）
-			full := make([]byte, len(line))
-			copy(full, line)
-			events = append(events, full)
+			// 复制字节——scanner.Bytes() 是临时缓冲区
+			events = append(events, append(json.RawMessage(nil), rec.JSON...))
 		}
 	}
 	return events, scanner.Err()
@@ -203,21 +219,10 @@ func (s *Store) Replay(goalID string, fromSeq int) ([]json.RawMessage, error) {
 // LoadState 加载最新的状态快照 state.json。
 // 如果文件不存在——返回空的 GoalState（无事件被应用）。
 func (s *Store) LoadState(goalID string) (*GoalState, error) {
-	path := filepath.Join(s.baseDir, goalID, "state.json")
-	f, err := os.Open(path)
-	if os.IsNotExist(err) {
-		return &GoalState{GoalID: goalID}, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("statestore: 打开 state.json 失败: %w", err)
-	}
-	defer f.Close()
-
-	var state GoalState
-	if err := json.NewDecoder(f).Decode(&state); err != nil {
-		return nil, fmt.Errorf("statestore: 解码 state.json 失败: %w", err)
-	}
-	return &state, nil
+	// S2（2026-09-12）：函数体逐字移入 `loadStateLocked`（mark_completed.go），
+	// 使 `MarkNodeCompleted` 能在**同一临界区**内完成「检查-插入-落盘」。
+	// 本方法**不加锁**——与改前语义一致。
+	return s.loadStateLocked(goalID)
 }
 
 // SaveSnapshot 写入带 seq 的快照到 snapshots/ 目录（R151, R196）。
@@ -300,26 +305,9 @@ func (s *Store) LoadLatestSnapshot(goalID string) (*GoalState, error) {
 
 // SaveState 持久化状态快照 state.json。使用原子写入（写入 .tmp → rename）。
 func (s *Store) SaveState(goalID string, state *GoalState) error {
+	// S2（2026-09-12）：函数体逐字移入 `saveStateLocked`（mark_completed.go）。
+	// 本方法**保留取锁**——与改前语义一致。
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	dir := filepath.Join(s.baseDir, goalID)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("statestore: 创建目录失败: %w", err)
-	}
-
-	path := filepath.Join(dir, "state.json")
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
-	if err != nil {
-		return fmt.Errorf("statestore: 创建 state 临时文件失败: %w", err)
-	}
-	if err := json.NewEncoder(f).Encode(state); err != nil {
-		f.Close()
-		return fmt.Errorf("statestore: 编码 state 失败: %w", err)
-	}
-	f.Close()
-
-	// 原子 rename——崩溃安全（renameWithRetry=Windows 瞬态锁防护，见该函数注记）
-	return renameWithRetry(tmp, path)
+	return s.saveStateLocked(goalID, state)
 }

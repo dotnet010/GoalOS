@@ -85,14 +85,100 @@ type CheckPrimitive interface {
 }
 
 // ExecPrimitive 执行原语：启动 Plugin 子进程→执行实际操作→产出 Artifact。
-// v0.2.0 W1: exec() 已修复——发布 ActionScheduled 事件。StateMachineRun 接入生产路径。
+//
+// ⚠️ **状态纠正（2026-09-12 · W-10 A8 核实）**：原注释写「v0.2.0 W1: exec() 已修复
+// ——发布 ActionScheduled 事件。StateMachineRun 接入生产路径。」——**该声明与事实不符**：
+// `exec()` 仍是空壳（只发 `ActionStarted` 后 `return nil`）、**零生产调用点**、
+// 也**从未发布过 `ActionScheduled`**（那是 Scheduler 的事件）。原文保留于
+// `P7_RECORDS.md` P7-04 的关联记录中；此处按 §4.0.7「不静默改写」纪律**标注为不成立**。
 type ExecPrimitive interface {
 	Primitive
 	// RequestExecution 提交 Action 到 PluginRunner 异步执行。
-	// 发布 ActionExecutionRequested 事件。PluginRunner 订阅后启动子进程。
-	// 返回的 Result 由 PluginRunner 通过 EventBus 回传。
+	//
+	// ── 契约（S3a 补建，2026-09-12 —— 依 `1-plan…md:396`「Jobs：RequestExecution 契约
+	//    写进接口注释｜采纳，写入 S3a」；三段式写法套用本工程 Meyer 的 Pre/Post/Inv 先例）──
+	//
+	// **Pre（前置条件）**：`actionID` **已通过 Check 原语**（准入已裁决）。
+	//   未过 Check 而调用 = 违反本契约；本方法**不重复做准入判断**。
+	//
+	// **Post（后置条件）**：同一 `(goal, action, session)` **不重复派发**。
+	//   重复调用同一三元组**不得**产生第二次派发。
+	//
+	// **Inv（不变量）**：**副作用至多发生一次**（at-most-once side effect）。
+	//
+	// **事件**：成功派发时发布 `ActionExecutionRequested`（`07:409-413`，Publisher=
+	//   PipelineRunner）。PluginRunner 订阅该事件后启动子进程；结果由 PluginRunner
+	//   经 EventBus 回传（`ActionCompleted`/`ActionFailed`）。
+	//
+	// ⚠️ **与 `ActionStarted` 的分工**：本方法发布的是**请求**事件（早）；
+	//   `ActionStarted` 由 **PluginRunner** 在子进程真收到 `execute` 消息时发布（晚，
+	//   `07:510-511`）。**本方法不发布 `ActionStarted`**。
+	//
 	// R-503: session_token 使用 crypto/rand 生成，32 字节，entropy ≥ 256 bit。
-	RequestExecution(actionID string) error
+	//
+	// ⚠️ **落地面（S3a 范围内）**：实现已就位但**生产零调用点**——「接入生产路径」属
+	//   **S3b**，且须与「PluginRunner 订阅改 `ActionExecutionRequested`」**同批交付**
+	//   （中间态 = 潜在双路径窗口，不允许存在于生产）。
+	//
+	// ── 签名（S3a 裁定 (a)「扩签名」，2026-09-12）────────────────────────────
+	//
+	// 原声明 `RequestExecution(actionID string) error` **装不下** `07:418-423` 注册的
+	// 五键 payload（缺 `action_type`/`target`/`params` 的来源）。PM 裁定扩签名，
+	// **由调用方透传其已持有的值**（不新建元数据源——避免制造第二份真相源）。
+	//
+	// 形式取**扁平形参**：与本接口族既有惯例一致（`Check(actionID string)`、
+	// `Decide(actionID string, execErr error)` 均为扁平）。扁平形参的**位置错配风险**
+	// 由契约测试的「透传完整性」断言封死（`s3a_request_execution_test.go` ①——
+	// `action_type` 与 `target` 相邻，若被写反该断言立即转红）。
+	//
+	// `sessionID` 入参的依据：Meyer 的 Post 身份三元组是 **(goal, action, session)**。
+	// `session` 不入 payload——它属于**信封**（`events.Event.SessionID`，R-772「同一 Goal
+	// 的不同 Session，新 Session 重做时递增」）。**不传它则 Post 无法按契约建键**，
+	// 而按 (goal, action) 建键会**永久阻断 R-771 的新 Session 重做**。
+	//
+	// ⚠️ `session_token` **不入参**：`07:422` 逐字「session_token: string  # 用于 Plugin
+	//   IPC HMAC. **PipelineRunner 生成**」——由实现生成。
+	RequestExecution(req ExecRequest) error
+}
+
+// ExecRequest —— `RequestExecution` 的输入（**缺口 3 扩展，2026-09-12**）。
+//
+// ── 为何由扁平形参改为具名结构体（**形式判断，非重新决策**）──────────────
+//
+// PM 已在 S3a 将「五个独立参数 vs 结构体」的**形式选择**授权给实现（原文：「你判断，
+// 不需要我再选一次，这是实现细节不是设计决定」）。S3a 选扁平是因为当时 arity=5 且
+// 与本接口族惯例（`Check(actionID)` / `Decide(actionID, execErr)`）一致。
+//
+// **缺口 3 使 arity 由 5 → 9** ⇒ 位置错配风险随参数数**显著增长**（S3a 的**变异 D**
+// 已实证该风险真实：`action_type`/`target` 写反时唯有契约测试能拦）。
+// ⇒ 改用具名结构体：**命名即校验**，且让 `Token` 与 `SessionToken` 的语义区分
+// 在**类型层面**清晰可辨（PM 缺口 3 要求 4）。
+//
+// ── 字段来源（PM 要求 2：从调用方已持有的 ActionApproved payload 透传）────
+//
+// 全部字段由调用方**透传其已持有的值**——**不新建元数据源**（S3a 裁定 (a) 的理由）。
+type ExecRequest struct {
+	// GoalID —— 目标标识（**C/D 项补入，2026-09-12**）。
+	// 订阅侧 handler 跑在**发布方 goroutine**上，若靠写 `pr.currentGoalID` 传递目标，
+	// 会与该字段的另一读者（状态机 goroutine）构成**跨 goroutine 写** ⇒ 数据竞争。
+	// ⇒ 由调用方**随请求携带**，`RequestExecution` 优先取本字段（空则回落 `currentGoalID`，
+	//    兼容状态机内部调用路径）。
+	GoalID string
+
+	// ── 执行基本面（S3a 原有 5 项）──
+	ActionID   string
+	ActionType string
+	Target     string
+	Params     map[string]any
+	SessionID  string // R-772 会话维度（信封；非 payload）
+
+	// ── 缺口 3 扩展 4 项（2026-09-12）：`ActionExecutionRequested` 原注册块缺此 4 键，
+	//    而消费端 `pluginrunner.handleActionApproved`/`executeAction` **依赖它们**——
+	//    硬切订阅会静默丢失输入（详见 `stub追踪清单.md §三-AH`）。──
+	RiskLevel   string // 决定 exec 超时 / 沙箱档位
+	DecisionPath string // 签发裁决路径（治理侧产出）
+	RequiredCapabilities []string // InitMessage 能力集
+	Token       string // **Capability Token 本体**——用于签名验证 + 撤销检查
 }
 
 // DecidePrimitive 决策原语：分析失败→选择路径（CONTINUE/RETRY/REPLAN/ESCALATE/ABORT）。
