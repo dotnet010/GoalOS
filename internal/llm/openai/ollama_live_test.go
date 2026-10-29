@@ -1,4 +1,4 @@
-package openai
+package openai_test
 
 import (
 	"context"
@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/goalos/goalos/internal/llm"
+	llmopenai "github.com/goalos/goalos/internal/llm/openai"
+	"github.com/goalos/goalos/test/ignitionkit"
 )
 
 // TestOllamaLive_PlanGoalStructuredCall 是真实模型车道，不进入默认回归。
@@ -26,17 +28,33 @@ func TestOllamaLive_PlanGoalStructuredCall(t *testing.T) {
 	if model == "" {
 		model = "qwen3.8"
 	}
+	root, err := ignitionkit.DefaultRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := ignitionkit.Create(root, "plan-goal-structured-call", "goal_ignition_001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ignitionkit.RequireOllamaHealthy(t, pack, ignitionkit.LiveHealthConfig{BaseURL: baseURL, Model: model})
+	t.Cleanup(func() {
+		if err := pack.Seal(); err != nil {
+			t.Errorf("封存 OpenAI live 证据: %v", err)
+		}
+	})
 	tool, err := llm.PlanGoalTool()
 	if err != nil {
 		t.Fatalf("PlanGoalTool: %v", err)
 	}
-	client := NewClient(Config{
+	client := llmopenai.NewClient(llmopenai.Config{
 		BaseURL:    strings.TrimRight(baseURL, "/") + "/v1",
 		APIKey:     "ollama",
 		Model:      model,
 		MaxTokens:  4096,
 		HTTPClient: &http.Client{},
 	})
+	wire := ignitionkit.NewWireRecorder(pack)
+	client.SetExchangeObserver(wire.Record)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	started := time.Now()
@@ -51,6 +69,14 @@ func TestOllamaLive_PlanGoalStructuredCall(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("真实 Ollama Complete: %v", err)
+	}
+	promptEvalCount := int64(response.Usage.PromptTokens)
+	contextUsage := pack.ContextUsage(&promptEvalCount)
+	if err := pack.WriteJSON("probe-context.json", contextUsage); err != nil {
+		t.Fatalf("记录上下文占用: %v", err)
+	}
+	if contextUsage.RedAbove90Percent {
+		t.Errorf("prompt_eval_count=%d 超过 num_ctx=%d 的 90%%", promptEvalCount, contextUsage.NumCtx)
 	}
 	t.Logf("live response: model=%s elapsed=%s content_len=%d tool_calls=%d stop=%q usage=%+v",
 		model, time.Since(started).Round(time.Millisecond), len(response.Content), len(response.ToolCalls), response.StopReason, response.Usage)
