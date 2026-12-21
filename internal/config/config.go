@@ -30,7 +30,7 @@ type Config struct {
 	Policy   PolicyConfig   `yaml:"policy"`
 	Guard    GuardConfig    `yaml:"guard"`   // Guard LLM 前置审查配置（R-1340）
 	Secrets  SecretsConfig  `yaml:"secrets"` // 主密钥文件配置（R-1387——secrets.key 唯一主密钥文件）
-	Persona  string         `yaml:"persona"`  // "concise"|"warm"|"minimal"
+	Persona  string         `yaml:"persona"` // "concise"|"warm"|"minimal"
 }
 
 // SecretsConfig 是主密钥文件配置（R-1387——secrets.key 唯一主密钥文件，0600）。
@@ -51,8 +51,8 @@ type GuardConfig struct {
 // DaemonConfig 是 Daemon 运行时配置。
 type DaemonConfig struct {
 	Port            int           `yaml:"port"`             // HTTP 端口。默认 18920
-	AutonomyLevel   string        `yaml:"autonomy_level"`  // "observe"|"suggest"|"approve"|"autonomous"。默认 "approve"
-	IdleTimeout     time.Duration `yaml:"idle_timeout"`    // 空闲超时后退出。默认 5m
+	AutonomyLevel   string        `yaml:"autonomy_level"`   // "observe"|"suggest"|"approve"|"autonomous"。默认 "approve"
+	IdleTimeout     time.Duration `yaml:"idle_timeout"`     // 空闲超时后退出。默认 5m
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"` // 优雅关闭超时。默认 5s
 	// SocketPath 是 UDS 治理通道路径（R-1322/R-1378）——审批族端点 UDS-only，
 	// 治理面不得暴露于 TCP。默认 "~/.goalos/run/daemon.sock"
@@ -73,13 +73,12 @@ type TrustedWorkloadEntry struct {
 	ExpiresAt    string `yaml:"expires_at"`    // ISO8601 可空（空=永不过期）
 }
 
-
-
 // MultiLLMConfig 是多模型验证配置（v0.1.0）。
 type MultiLLMConfig struct {
 	Enabled   bool               `yaml:"enabled"`
 	Providers []MultiLLMProvider `yaml:"providers"`
 }
+
 // MultiLLMProvider 是多模型验证的单个 Provider 配置。
 type MultiLLMProvider struct {
 	Name       string   `yaml:"name"`
@@ -88,6 +87,8 @@ type MultiLLMProvider struct {
 	BaseURL    string   `yaml:"base_url"`
 	AllowedFor []string `yaml:"allowed_for"`
 	MaxTokens  int      `yaml:"max_tokens"` // [FIXED] 新增：模型上下文长度，默认 8192
+	// Tools 在该 Provider 被选作 GoalAgent 的 Plan fallback 时必须显式为 true。
+	Tools *bool `yaml:"tools"`
 	// ForcePublicZone 强制公网域标记（R-1643——防内网代理透明穿透公网绕过 data_sharing
 	// 审查：如 Clash/vLLM 网关。LAN 端点配此开关=按公网对待）。
 	ForcePublicZone bool `yaml:"force_public_zone"`
@@ -95,27 +96,30 @@ type MultiLLMProvider struct {
 
 // PolicyConfig 是运行时策略配置（v0.1.0）。
 type PolicyConfig struct {
-	ApprovalTimeout       int     `yaml:"approval_timeout"`        // 审批超时秒数。默认 300
-	TokenTTL              int     `yaml:"token_ttl"`               // 行动令牌有效期秒数（R-1059）。默认 300
-	TokenBudget           int     `yaml:"token_budget"`            // 单 Goal Token 上限。默认 1_000_000
-	TokenWarning          float64 `yaml:"token_warning"`           // 预算警告阈值。默认 0.8
-	AutoFixMax            int     `yaml:"auto_fix_max"`            // 自修正最大次数。默认 3
-	FlowDegradeThreshold  int     `yaml:"flow_degrade_threshold"`  // Flow 降级触发次数。默认 3
-	GoalAnchorInterval    int     `yaml:"goal_anchor_interval"`    // GoalAnchor 检查间隔。默认 20
-	RecoveryRetryMax      int     `yaml:"recovery_retry_max"`      // Recovery 重试最大次数。默认 3
+	ApprovalTimeout      int     `yaml:"approval_timeout"`       // 审批超时秒数。默认 300
+	TokenTTL             int     `yaml:"token_ttl"`              // 行动令牌有效期秒数（R-1059）。默认 300
+	TokenBudget          int     `yaml:"token_budget"`           // 单 Goal Token 上限。默认 1_000_000
+	TokenWarning         float64 `yaml:"token_warning"`          // 预算警告阈值。默认 0.8
+	AutoFixMax           int     `yaml:"auto_fix_max"`           // 自修正最大次数。默认 3
+	FlowDegradeThreshold int     `yaml:"flow_degrade_threshold"` // Flow 降级触发次数。默认 3
+	GoalAnchorInterval   int     `yaml:"goal_anchor_interval"`   // GoalAnchor 检查间隔。默认 20
+	RecoveryRetryMax     int     `yaml:"recovery_retry_max"`     // Recovery 重试最大次数。默认 3
 }
 
 // LLMConfig 是 LLM Provider 配置。
 type LLMConfig struct {
-	Provider      string        `yaml:"provider"`        // "anthropic"|"openai"|"ollama"。默认 "anthropic"
-	Model         string        `yaml:"model"`           // 模型名
-	APIKeyEnv     string        `yaml:"api_key_env"`     // API Key 环境变量名。默认 "ANTHROPIC_API_KEY"
-	APIKey        string        `yaml:"api_key"`         // v0.1.0: 直接配置 API Key（优先级低于环境变量）
-	BaseURL       string        `yaml:"base_url"`        // API 基础 URL。Cloud 和 Ollama 均可配置
-	MaxTokens     int           `yaml:"max_tokens"`      // 最大 Token 数。默认 16384
-	Temperature   float32       `yaml:"temperature"`     // LLM 温度参数。0~2，默认 0.3
-	Timeout       time.Duration `yaml:"timeout"`         // 请求超时。默认 120s
-	PlanTimeout   time.Duration `yaml:"plan_timeout"`    // Plan 阶段超时。默认 600s
+	Provider  string `yaml:"provider"`    // "anthropic"|"openai"|"ollama"。默认 "anthropic"
+	Model     string `yaml:"model"`       // 模型名
+	APIKeyEnv string `yaml:"api_key_env"` // API Key 环境变量名。默认 "ANTHROPIC_API_KEY"
+	APIKey    string `yaml:"api_key"`     // v0.1.0: 直接配置 API Key（优先级低于环境变量）
+	BaseURL   string `yaml:"base_url"`    // API 基础 URL。Cloud 和 Ollama 均可配置
+	MaxTokens int    `yaml:"max_tokens"`  // 最大 Token 数。默认 16384
+	// Tools 显式声明模型支持标准 tool calling。真实 GoalAgent 必须显式为 true；
+	// nil=能力未知，与 false 一样拒绝启动，不能等首次 Align/Analyze/Plan 才失败。
+	Tools       *bool         `yaml:"tools"`
+	Temperature float32       `yaml:"temperature"`  // LLM 温度参数。0~2，默认 0.3
+	Timeout     time.Duration `yaml:"timeout"`      // 请求超时。默认 120s
+	PlanTimeout time.Duration `yaml:"plan_timeout"` // Plan 阶段超时。默认 600s
 	// ForcePublicZone 强制公网域标记（R-1643——同上，主 LLM 段）。
 	ForcePublicZone bool `yaml:"force_public_zone"`
 }
@@ -141,10 +145,10 @@ func Default() *Config {
 			Timeout:     120 * time.Second,
 			PlanTimeout: 600 * time.Second,
 		},
-			Policy: PolicyConfig{
-				ApprovalTimeout: 300, TokenTTL: 300, TokenBudget: 1_000_000, TokenWarning: 0.8,
-				AutoFixMax: 3, FlowDegradeThreshold: 3, GoalAnchorInterval: 20, RecoveryRetryMax: 3,
-			},
+		Policy: PolicyConfig{
+			ApprovalTimeout: 300, TokenTTL: 300, TokenBudget: 1_000_000, TokenWarning: 0.8,
+			AutoFixMax: 3, FlowDegradeThreshold: 3, GoalAnchorInterval: 20, RecoveryRetryMax: 3,
+		},
 		// R-1387: 主密钥唯一文件 secrets.key（0600）——secrets.enc 仅一次性导入源
 		Secrets: SecretsConfig{
 			KeyPath: "~/.goalos/secrets.key",
@@ -256,6 +260,9 @@ func loadYAML(path string, cfg *Config) error {
 	if fileCfg.LLM.BaseURL != "" {
 		cfg.LLM.BaseURL = fileCfg.LLM.BaseURL
 	}
+	if fileCfg.LLM.Tools != nil {
+		cfg.LLM.Tools = fileCfg.LLM.Tools
+	}
 	if fileCfg.LLM.Timeout != 0 {
 		cfg.LLM.Timeout = fileCfg.LLM.Timeout
 	}
@@ -265,14 +272,30 @@ func loadYAML(path string, cfg *Config) error {
 	// R-1060 (D-9): Policy 段曾整段嵌在 PlanTimeout 的 if 块内——
 	// PlanTimeout 未显式配置时 Policy 全部静默丢弃（含负值不生效的假象）。
 	// 已提升到函数级，与 LLM 段并列。
-	if fileCfg.Policy.ApprovalTimeout != 0 { cfg.Policy.ApprovalTimeout = fileCfg.Policy.ApprovalTimeout }
-	if fileCfg.Policy.TokenTTL != 0 { cfg.Policy.TokenTTL = fileCfg.Policy.TokenTTL }
-	if fileCfg.Policy.TokenBudget != 0 { cfg.Policy.TokenBudget = fileCfg.Policy.TokenBudget }
-	if fileCfg.Policy.TokenWarning != 0 { cfg.Policy.TokenWarning = fileCfg.Policy.TokenWarning }
-	if fileCfg.Policy.AutoFixMax != 0 { cfg.Policy.AutoFixMax = fileCfg.Policy.AutoFixMax }
-	if fileCfg.Policy.FlowDegradeThreshold != 0 { cfg.Policy.FlowDegradeThreshold = fileCfg.Policy.FlowDegradeThreshold }
-	if fileCfg.Policy.GoalAnchorInterval != 0 { cfg.Policy.GoalAnchorInterval = fileCfg.Policy.GoalAnchorInterval }
-	if fileCfg.Policy.RecoveryRetryMax != 0 { cfg.Policy.RecoveryRetryMax = fileCfg.Policy.RecoveryRetryMax }
+	if fileCfg.Policy.ApprovalTimeout != 0 {
+		cfg.Policy.ApprovalTimeout = fileCfg.Policy.ApprovalTimeout
+	}
+	if fileCfg.Policy.TokenTTL != 0 {
+		cfg.Policy.TokenTTL = fileCfg.Policy.TokenTTL
+	}
+	if fileCfg.Policy.TokenBudget != 0 {
+		cfg.Policy.TokenBudget = fileCfg.Policy.TokenBudget
+	}
+	if fileCfg.Policy.TokenWarning != 0 {
+		cfg.Policy.TokenWarning = fileCfg.Policy.TokenWarning
+	}
+	if fileCfg.Policy.AutoFixMax != 0 {
+		cfg.Policy.AutoFixMax = fileCfg.Policy.AutoFixMax
+	}
+	if fileCfg.Policy.FlowDegradeThreshold != 0 {
+		cfg.Policy.FlowDegradeThreshold = fileCfg.Policy.FlowDegradeThreshold
+	}
+	if fileCfg.Policy.GoalAnchorInterval != 0 {
+		cfg.Policy.GoalAnchorInterval = fileCfg.Policy.GoalAnchorInterval
+	}
+	if fileCfg.Policy.RecoveryRetryMax != 0 {
+		cfg.Policy.RecoveryRetryMax = fileCfg.Policy.RecoveryRetryMax
+	}
 	// R-836: MultiLLM 配置复制——之前遗漏导致始终 disabled
 	cfg.MultiLLM.Enabled = fileCfg.MultiLLM.Enabled
 	cfg.MultiLLM.Providers = fileCfg.MultiLLM.Providers
@@ -313,7 +336,7 @@ func (cfg *Config) Validate() error {
 	if cfg.Daemon.Port < 1 || cfg.Daemon.Port > 65535 {
 		return fmt.Errorf("daemon.port 必须在 1-65535，当前: %d", cfg.Daemon.Port)
 	}
-	validAutonomy := map[string]bool{"observe":true,"suggest":true,"approve":true,"autonomous":true}
+	validAutonomy := map[string]bool{"observe": true, "suggest": true, "approve": true, "autonomous": true}
 	if !validAutonomy[cfg.Daemon.AutonomyLevel] {
 		return fmt.Errorf("daemon.autonomy_level 无效值 '%s'。有效: observe|suggest|approve|autonomous", cfg.Daemon.AutonomyLevel)
 	}
@@ -325,6 +348,9 @@ func (cfg *Config) Validate() error {
 	}
 	if cfg.LLM.BaseURL != "" && !strings.HasPrefix(cfg.LLM.BaseURL, "http") {
 		return fmt.Errorf("llm.base_url 必须以 http:// 或 https:// 开头，当前: %s", cfg.LLM.BaseURL)
+	}
+	if err := cfg.ValidatePlanningToolCapabilities(); err != nil {
+		return err
 	}
 	// R-1060 (D-3): 负值穿透 = AfterFunc 立即触发 = 审批全线秒拒（拒绝服务）。
 	// 合并语义保证默认值已应用（文件 0 值=未设置→默认），此处只拦显式非法值。
@@ -339,6 +365,24 @@ func (cfg *Config) Validate() error {
 	// hex 格式非法/expires_at 非法 ISO8601/条目重复（同 publisher_key+artifact_hash）→拒绝启动。
 	if err := validateTrustedWorkloads(cfg.Daemon.TrustedWorkloads); err != nil {
 		return err
+	}
+	return nil
+}
+
+// ValidatePlanningToolCapabilities 校验所有会进入 Align/Analyze/Plan 的真实 Provider。
+// 默认 StubAgent 不发 LLM 请求，故无 BaseURL 且非 Ollama 时不强求能力声明。
+func (cfg *Config) ValidatePlanningToolCapabilities() error {
+	usesRealGoalAgent := cfg.LLM.Provider == "ollama" || os.Getenv("OLLAMA_MODEL") != "" ||
+		cfg.LLM.BaseURL != "" || os.Getenv("GOALOS_LLM_BASE_URL") != ""
+	if usesRealGoalAgent && (cfg.LLM.Tools == nil || !*cfg.LLM.Tools) {
+		return fmt.Errorf("llm.tools 必须显式为 true：%s/%s 将用于 Align/Analyze/Plan，能力未知或不支持工具时禁止启动", cfg.LLM.Provider, cfg.LLM.Model)
+	}
+	// cmd/goalos 在 Providers[1] 存在时无条件把它安装为 GoalAgent fallback。
+	if len(cfg.MultiLLM.Providers) > 1 {
+		fallback := cfg.MultiLLM.Providers[1]
+		if fallback.Tools == nil || !*fallback.Tools {
+			return fmt.Errorf("multi_llm.providers[1].tools 必须显式为 true：%s/%s 是 Plan fallback，能力未知或不支持工具时禁止启动", fallback.Name, fallback.Model)
+		}
 	}
 	return nil
 }
@@ -392,33 +436,56 @@ func LoadTest(configDir string) (*Config, error) {
 	return Load(configDir + "/daemon.yaml")
 }
 func WriteDefault(path string) error {
-	defaultYAML := `# GoalOS 配置文件 — 首次启动自动生成
+	defaults := Default()
+	defaultYAML := fmt.Sprintf(`# GoalOS 配置文件 — 首次启动自动生成
 # 修改后保存，然后执行: curl -X POST http://localhost:18920/api/system/reload
 
 daemon:
-  port: 18920               # HTTP 端口
-  autonomy_level: approve    # observe|suggest|approve|autonomous
+  port: %d               # HTTP 端口
+  autonomy_level: %s    # observe|suggest|approve|autonomous
 
 llm:
-  provider: openai           # LLM 供应商: openai|anthropic|ollama
-  model: glm-5.1             # 模型名称
-  api_key: ""                # API Key。直接填写或留空使用环境变量
-  base_url: ""               # API 地址。空=使用默认端点。示例: https://api.openai.com/v1
-  max_tokens: 4096
-  temperature: 0.3
-  timeout: 300s
+  provider: %s           # LLM 供应商: openai|anthropic|ollama
+  model: %s             # 模型名称
+  api_key: %q                # API Key。直接填写或留空使用环境变量
+  base_url: %q               # API 地址。空=使用默认端点。示例: https://api.openai.com/v1
+  max_tokens: %d
+  # tools: true            # 使用 base_url 或 Ollama 时必须取消注释并显式声明
+  temperature: %v
+  timeout: %s
+  plan_timeout: %s
 
 policy:
-  approval_timeout: 300        # 审批超时秒数
-  token_ttl: 300               # 行动令牌有效期秒数（R-1059）
-  token_budget: 1000000        # 单 Goal Token 上限
-  token_warning: 0.8           # 预算警告阈值
-  auto_fix_max: 3              # 自修正最大次数
-  flow_degrade_threshold: 3    # Flow 降级触发
-  goal_anchor_interval: 20     # GoalAnchor 检查间隔
-  recovery_retry_max: 3        # Recovery 重试最大
+  approval_timeout: %d        # 审批超时秒数
+  token_ttl: %d               # 行动令牌有效期秒数（R-1059）
+  token_budget: %d            # 单 Goal Token 上限
+  token_warning: %v           # 预算警告阈值
+  auto_fix_max: %d            # 自修正最大次数
+  flow_degrade_threshold: %d  # Flow 降级触发
+  goal_anchor_interval: %d    # GoalAnchor 检查间隔
+  recovery_retry_max: %d      # Recovery 重试最大
 
-persona: concise             # concise|warm|minimal
-`
+persona: %s                   # concise|warm|minimal
+`,
+		defaults.Daemon.Port,
+		defaults.Daemon.AutonomyLevel,
+		defaults.LLM.Provider,
+		defaults.LLM.Model,
+		defaults.LLM.APIKey,
+		defaults.LLM.BaseURL,
+		defaults.LLM.MaxTokens,
+		defaults.LLM.Temperature,
+		defaults.LLM.Timeout,
+		defaults.LLM.PlanTimeout,
+		defaults.Policy.ApprovalTimeout,
+		defaults.Policy.TokenTTL,
+		defaults.Policy.TokenBudget,
+		defaults.Policy.TokenWarning,
+		defaults.Policy.AutoFixMax,
+		defaults.Policy.FlowDegradeThreshold,
+		defaults.Policy.GoalAnchorInterval,
+		defaults.Policy.RecoveryRetryMax,
+		defaults.Persona,
+	)
 	return os.WriteFile(path, []byte(defaultYAML), 0600)
 }

@@ -90,11 +90,19 @@ llm:
   model: qwen3.6-flash
   api_key: "sk-..."         # API Key 直接填写，不需要环境变量
   base_url: https://your-llm-api.com/v1
-  max_tokens: 65536
+  tools: true
+  max_tokens: 16384       # 已验证本地车道的推荐起点，建议显式配置
+  plan_timeout: 600s      # 显式设置 Plan 阶段预算
 
 # 热加载配置（无需重启 daemon）
 # curl -X POST http://localhost:18920/api/system/reload
 ```
+
+`tools: true` 是运维方对端点支持 Align/Analyze/Plan 标准工具调用的显式能力声明，不是自动能力探测。从旧版本升级时，主 LLM 使用 `base_url`（或 Ollama）时必须在该项下方声明 `tools: true`，配置 `multi_llm.providers[1]` 时也必须补充该能力声明，否则启动和热加载校验会拒绝配置。如果端点不支持工具调用，不应启用此开关，应改用支持标准工具调用的端点。
+
+内存 `Default()`、缺文件加载路径与自动生成文件的 writer 均使用 `max_tokens: 16384`、`plan_timeout: 600s`；writer 从同一组 `Default()` 值渲染这些字段。已验证的本地 qwen3.8 / `num_ctx=32768` 车道推荐从 16384 / 600s 开始；这不是所有模型通用的上限，也不是时延保证。
+
+本地 Ollama 规划车道必须通过派生模型固定模型级 `num_ctx`，不得依赖环境继承的 `OLLAMA_CONTEXT_LENGTH`，也不得认为基础模型会保留派生模型的设置。Modelfile 步骤及 262144 与 32768 的特定机器 Plan 时长对照见 [LLM 运维说明](LLM-OPERATIONS.md)。
 
 ### 多模型验证
 

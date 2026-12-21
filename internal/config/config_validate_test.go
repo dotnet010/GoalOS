@@ -28,6 +28,7 @@ const validBaseConfig = `llm:
   provider: anthropic
   model: claude-test
   base_url: https://api.example.com/v1
+  tools: true
 daemon:
   port: 18920
   autonomy_level: approve
@@ -43,6 +44,7 @@ llm:
   provider: anthropic
   model: claude-test
   base_url: https://api.example.com/v1
+  tools: true
 `)
 	_, err := config.Load(path)
 	if err == nil {
@@ -99,5 +101,99 @@ func TestConfig_TokenTTLDefault(t *testing.T) {
 	cfg := config.Default()
 	if cfg.Policy.TokenTTL != 300 {
 		t.Errorf("expected default token_ttl 300, got %d", cfg.Policy.TokenTTL)
+	}
+}
+
+func TestConfig_PlanningProvidersRequireExplicitToolCapability(t *testing.T) {
+	for _, env := range []string{"OLLAMA_MODEL", "GOALOS_LLM_BASE_URL"} {
+		t.Setenv(env, "")
+	}
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr bool
+	}{
+		{name: "真实主 Provider 未声明能力", yaml: `llm:
+  provider: ollama
+  model: qwen3.8
+`, wantErr: true},
+		{name: "真实主 Provider 显式无工具能力", yaml: `llm:
+  provider: ollama
+  model: qwen3.8
+  tools: false
+`, wantErr: true},
+		{name: "真实主 Provider 显式支持", yaml: `llm:
+  provider: ollama
+  model: qwen3.8
+  tools: true
+`, wantErr: false},
+		{name: "默认 Stub 不需要工具声明", yaml: `llm:
+  provider: anthropic
+  model: stub-default
+`, wantErr: false},
+		{name: "GoalAgent fallback 未声明能力", yaml: `multi_llm:
+  providers:
+    - {name: review, model: review-model}
+    - {name: fallback, model: fallback-model}
+`, wantErr: true},
+		{name: "GoalAgent fallback 显式支持", yaml: `multi_llm:
+  providers:
+    - {name: review, model: review-model}
+    - {name: fallback, model: fallback-model, tools: true}
+`, wantErr: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeTempConfig(t, tt.yaml)
+			cfg, err := config.Load(path)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Load error=%v, wantErr=%t", err, tt.wantErr)
+			}
+			if err == nil && cfg == nil {
+				t.Fatal("成功 Load 不得返回 nil config")
+			}
+		})
+	}
+}
+
+func TestConfig_LoadFailureNeverReturnsDefaultConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		yaml string
+	}{
+		{name: "YAML 损坏", yaml: "llm: [\n"},
+		{name: "真实 Provider 未声明 tools", yaml: "llm:\n  provider: ollama\n  model: qwen3.8\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, env := range []string{"OLLAMA_MODEL", "GOALOS_LLM_BASE_URL"} {
+				t.Setenv(env, "")
+			}
+			cfg, err := config.Load(writeTempConfig(t, tt.yaml))
+			if err == nil {
+				t.Fatal("非法配置必须返回错误")
+			}
+			if cfg != nil {
+				t.Fatalf("配置错误不得回退或泄漏默认配置继续启动: %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestConfig_ReloadRejectsPlanningProviderWithoutTools(t *testing.T) {
+	path := writeTempConfig(t, validBaseConfig)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("valid config must load: %v", err)
+	}
+	if cfg.LLM.Tools == nil || !*cfg.LLM.Tools {
+		t.Fatal("loadYAML 必须保留 llm.tools: true，不能因字段复制遗漏而误判能力未知")
+	}
+	bad := writeTempConfig(t, `llm:
+  provider: ollama
+  model: qwen3.8
+  tools: false
+`)
+	if err := cfg.Reload(bad); err == nil {
+		t.Fatal("Reload 必须拒绝显式无工具能力的 Align/Analyze/Plan Provider")
 	}
 }

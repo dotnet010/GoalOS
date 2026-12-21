@@ -9,8 +9,8 @@ package scheduler
 import (
 	"context"
 	"fmt"
-	"strings"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -122,11 +122,11 @@ SUMMARY: 一句话总结`
 
 	req := &llm.ChatRequest{
 		Messages: []llm.Message{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: prompt},
+			{Role: llm.RoleSystem, Content: systemPrompt},
+			{Role: llm.RoleUser, Content: prompt},
 		},
 		MaxTokens:  800, // R-862: 增加 token 以容纳结构化输出（原 500）
-		ToolChoice: "none",
+		ToolChoice: llm.ToolChoice{Mode: llm.ToolChoiceNone},
 	}
 
 	resp, err := p.Client.Chat(ctx, req)
@@ -222,11 +222,11 @@ SUMMARY: 一句话总结`
 
 	req := &llm.ChatRequest{
 		Messages: []llm.Message{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: prompt},
+			{Role: llm.RoleSystem, Content: systemPrompt},
+			{Role: llm.RoleUser, Content: prompt},
 		},
 		MaxTokens:  800,
-		ToolChoice: "none",
+		ToolChoice: llm.ToolChoice{Mode: llm.ToolChoiceNone},
 	}
 
 	resp, err := p.Client.Chat(ctx, req)

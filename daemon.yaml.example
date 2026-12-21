@@ -16,6 +16,7 @@ llm:
   api_key: ""                    # 填写 API Key。也支持环境变量 GOALOS_LLM_API_KEY
   base_url: ""                   # API 地址。空=默认端点
   max_tokens: 4096
+  tools: true                    # 真实 GoalAgent 必须显式声明标准 tool calling；未知/false 均拒绝启动
   temperature: 0.3
   timeout: 300s
   plan_timeout: 600s             # Plan 阶段超时。默认 600s（config.go 同步键）
@@ -31,6 +32,7 @@ llm:
 #       allowed_for: [L0,L1,L2,L3,L4,L5]
 #     - name: secondary
 #       model: gpt-4o
+#       tools: true              # 第二项会安装为 Plan fallback，必须显式声明工具能力
 
 # 模型粒度扩展（会议 #207 R-1424）：默认按档位路由（small/medium/strong）；
 # 可显式覆盖为具体提供商 API+模型。粒度=全局/阶段/Flow/Agent 四级，后者覆盖前者。

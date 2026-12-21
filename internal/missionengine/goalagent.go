@@ -9,9 +9,11 @@ package missionengine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -153,11 +155,17 @@ func (g *GoalAgent) alignAndAnalyze(goal string, ctx Context) (*alignAnalyzeResu
 	defer cancel()
 
 	prompt := g.buildAlignAnalyzePrompt(goal, ctx)
+	alignTool, err := llm.AlignAnalyzeTool()
+	if err != nil {
+		return nil, fmt.Errorf("构造目标理解工具: %w", err)
+	}
 	req := &llm.ChatRequest{
 		Messages: []llm.Message{
-			{Role: "system", Content: prompt},
-			{Role: "user", Content: fmt.Sprintf("目标：%s\n请分析此目标并返回 JSON。", sanitizeGoal(goal))},
+			{Role: llm.RoleSystem, Content: prompt},
+			{Role: llm.RoleUser, Content: fmt.Sprintf("目标：%s\n请分析此目标并调用 align_analyze 工具。", sanitizeGoal(goal))},
 		},
+		Tools:      []llm.Tool{alignTool},
+		ToolChoice: llm.NamedToolChoice(llm.AlignAnalyzeToolName),
 	}
 
 	response, err := g.llm.Chat(planCtx, req)
@@ -166,9 +174,11 @@ func (g *GoalAgent) alignAndAnalyze(goal string, ctx Context) (*alignAnalyzeResu
 		return nil, fmt.Errorf("LLM 调用失败: %w", err)
 	}
 
+	content, err := alignAnalyzeToolArguments(response)
+	if err != nil {
+		return nil, fmt.Errorf("Align+Analyze 响应不符合结构化 tool calling 协议: %w", err)
+	}
 	g.trackTokens(ctx.GoalID, response)
-	content := response.Content
-
 	result, err := g.parseAlignAnalyzeResponse(content)
 	if err != nil {
 		// [FIXED] 直接返回解析错误，不调用 fallback
@@ -184,6 +194,50 @@ func (g *GoalAgent) alignAndAnalyze(goal string, ctx Context) (*alignAnalyzeResu
 	result.Criteria.GoalID = ctx.GoalID
 	result.Analysis.GoalID = ctx.GoalID
 	return result, nil
+}
+
+// AlignAnalyzeToolCallError 表示目标理解响应违反结构化 tool calling 契约。
+// 调用方可用 errors.As 判别协议失败，不必匹配错误文本。
+type AlignAnalyzeToolCallError struct {
+	Reason string
+}
+
+func (e *AlignAnalyzeToolCallError) Error() string { return e.Reason }
+
+func alignAnalyzeToolCallErrorf(format string, args ...interface{}) error {
+	return &AlignAnalyzeToolCallError{Reason: fmt.Sprintf(format, args...)}
+}
+
+// alignAnalyzeToolArguments 只接受 align_analyze 的结构化参数；Content 与 reasoning
+// 都不能替代工具调用，length 表示可能截断，必须 fail-closed。
+func alignAnalyzeToolArguments(response *llm.ChatResponse) (string, error) {
+	if response == nil {
+		return "", alignAnalyzeToolCallErrorf("空响应")
+	}
+	if response.StopReason == llm.StopReasonLength {
+		return "", alignAnalyzeToolCallErrorf("finish_reason=length，响应可能截断")
+	}
+	if len(response.ToolCalls) != 1 {
+		return "", alignAnalyzeToolCallErrorf("期望恰 1 个 align_analyze tool call，实得 %d；空 Content 或仅 reasoning 均不构成成功响应", len(response.ToolCalls))
+	}
+	call := response.ToolCalls[0]
+	if call.Name != llm.AlignAnalyzeToolName {
+		return "", alignAnalyzeToolCallErrorf("期望工具 %q，实得 %q", llm.AlignAnalyzeToolName, call.Name)
+	}
+	if strings.TrimSpace(call.ID) == "" {
+		return "", alignAnalyzeToolCallErrorf("align_analyze tool call 缺少 ID，无法回灌 tool 结果")
+	}
+	arguments := strings.TrimSpace(call.Arguments)
+	if arguments == "" {
+		return "", alignAnalyzeToolCallErrorf("align_analyze tool call 参数为空")
+	}
+	if !json.Valid([]byte(arguments)) {
+		return "", alignAnalyzeToolCallErrorf("align_analyze tool call 参数不是合法 JSON")
+	}
+	if arguments[0] != '{' {
+		return "", alignAnalyzeToolCallErrorf("align_analyze tool call 参数必须是 JSON 对象；拒绝 JSON 字符串双编码或其他非对象参数")
+	}
+	return call.Arguments, nil
 }
 
 // Plan 在 Flow 模板约束内生成 MissionGraph（R-350）。
@@ -213,12 +267,17 @@ func (g *GoalAgent) planInternal(goal string, flowName string, ctx Context) (*Mi
 		userMessage += fmt.Sprintf("\n使用 Flow 模板: %s。请在此模板约束内生成任务图。", flowName)
 	}
 
+	planTool, err := llm.PlanGoalTool()
+	if err != nil {
+		return nil, fmt.Errorf("构造规划工具: %w", err)
+	}
 	req := &llm.ChatRequest{
 		Messages: []llm.Message{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userMessage},
+			{Role: llm.RoleSystem, Content: systemPrompt},
+			{Role: llm.RoleUser, Content: userMessage},
 		},
-		ToolChoice: "required",
+		Tools:      []llm.Tool{planTool},
+		ToolChoice: llm.ToolChoice{Mode: llm.ToolChoiceRequired},
 	}
 
 	// R-835: LLM 调用期间每 2s 推送心跳——证明系统在工作
@@ -247,18 +306,32 @@ func (g *GoalAgent) planInternal(goal string, flowName string, ctx Context) (*Mi
 	}
 
 	g.trackTokens(ctx.GoalID, response)
-	content := response.Content
-	log.Printf("[GoalAgent] LLM response (%d chars): %.200s", len(content), content)
+	content, err := planToolArguments(response)
+	if err != nil {
+		var toolCallErr *PlanToolCallError
+		if response.StopReason == llm.StopReasonLength && errors.As(err, &toolCallErr) {
+			err = &PlanResponseTruncated{Err: toolCallErr}
+		}
+		return nil, fmt.Errorf("LLM 规划响应不符合结构化 tool calling 协议: %w", err)
+	}
+	log.Printf("[GoalAgent] LLM tool call (%d chars): %.200s", len(content), content)
 	// 完整原始输出写入文件——用于调试
-	rawFile := fmt.Sprintf("/tmp/llm-raw-%s.json", ctx.GoalID)
-	os.WriteFile(rawFile, []byte(content), 0644)
-	log.Printf("[GoalAgent] Full raw LLM output written to %s", rawFile)
+	rawFile, rawErr := writeRawOutput(ctx.GoalID, content)
+	if rawErr != nil {
+		log.Printf("[GoalAgent] 原始输出写盘失败: %v", rawErr)
+	}
+	if rawFile != "" {
+		log.Printf("[GoalAgent] Full raw LLM output written to %s", rawFile)
+	}
 
 	graph, err := g.parseResponse(content)
 	if err != nil {
 		log.Printf("[GoalAgent] 解析 MissionGraph 失败: %v。LLM 原始输出 (%d chars): %.500s",
 			err, len(content), content)
 		// [FIXED] 直接返回解析错误，不调用 fallbackPlan
+		if rawFile == "" {
+			return nil, fmt.Errorf("解析 LLM 响应失败: %w（原始输出写盘失败，见上方日志）", err)
+		}
 		return nil, fmt.Errorf("解析 LLM 响应失败: %w。完整原始输出见 %s", err, rawFile)
 	}
 	// [FIXED] 验证图不为空
@@ -269,6 +342,87 @@ func (g *GoalAgent) planInternal(goal string, flowName string, ctx Context) (*Mi
 		return nil, fmt.Errorf("LLM 返回了空的节点列表")
 	}
 	return graph, nil
+}
+
+// PlanToolCallError 表示规划响应违反结构化 tool calling 契约。
+// 调用方可用 errors.As 判别协议失败，不必匹配错误文本。
+type PlanToolCallError struct {
+	Reason string
+}
+
+func (e *PlanToolCallError) Error() string { return e.Reason }
+
+// PlanResponseTruncated 表示 length 截断导致规划响应没有合规工具调用。
+// 完整且合规的 ToolCall 仍按既有路径处理；本类型不改变成功判定或重试政策。
+type PlanResponseTruncated struct {
+	Err *PlanToolCallError
+}
+
+func (e *PlanResponseTruncated) Error() string {
+	if e == nil || e.Err == nil {
+		return "LLM 规划响应因 length 截断"
+	}
+	return "LLM 规划响应因 length 截断: " + e.Err.Error()
+}
+
+func (e *PlanResponseTruncated) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func planToolCallErrorf(format string, args ...interface{}) error {
+	return &PlanToolCallError{Reason: fmt.Sprintf(format, args...)}
+}
+
+// planToolArguments 只接受标准结构化 tool_calls，不把 Content 中的信封形文本
+// 当作成功降级路径。否则「偶尔能解析出图」会掩盖 wire 协议仍未生效。
+func planToolArguments(response *llm.ChatResponse) (string, error) {
+	if response == nil {
+		return "", planToolCallErrorf("空响应")
+	}
+	if len(response.ToolCalls) != 1 {
+		return "", planToolCallErrorf("期望恰 1 个 plan_goal tool call，实得 %d", len(response.ToolCalls))
+	}
+	call := response.ToolCalls[0]
+	if call.Name != llm.PlanGoalToolName {
+		return "", planToolCallErrorf("期望工具 %q，实得 %q", llm.PlanGoalToolName, call.Name)
+	}
+	if call.ID == "" {
+		return "", planToolCallErrorf("plan_goal tool call 缺少 ID，无法回灌 tool 结果")
+	}
+	arguments := strings.TrimSpace(call.Arguments)
+	if arguments == "" {
+		return "", planToolCallErrorf("plan_goal tool call 参数为空")
+	}
+	if !json.Valid([]byte(arguments)) {
+		return "", planToolCallErrorf("plan_goal tool call 参数不是合法 JSON")
+	}
+	if arguments[0] != '{' {
+		return "", planToolCallErrorf("plan_goal tool call 参数必须是 JSON 对象；拒绝 JSON 字符串双编码或其他非对象参数")
+	}
+	return call.Arguments, nil
+}
+
+// writeRawOutput 把 LLM 原始输出落盘供调试，返回落盘路径；失败返回空路径 + 错误。
+//
+// 路径必须由 os.TempDir() 构造：Windows 原生 API 会把字面量 "/tmp/..." 解析成**当前盘**的
+// "\tmp\..."（如 D:\tmp\...），而该目录通常不存在 ⇒ 写盘 ENOENT。
+// 历史缺陷：曾硬编码 "/tmp/llm-raw-*.json" 且丢弃 os.WriteFile 的 error，导致调用方在错误信息里
+// 声称"已存原始输出"而磁盘上并无此文件（S3b「存证落空」的成因）。
+//
+// 返回空路径即表示**未落盘**，调用方不得声称"已存"。
+func writeRawOutput(goalID, content string) (string, error) {
+	// goalID 可能含路径分隔符（Windows 上 '/' 与 '\' 皆是）——替换后再拼接，避免写出 temp 目录之外。
+	safe := strings.NewReplacer("/", "_", "\\", "_").Replace(goalID)
+	rawFile := filepath.Join(os.TempDir(), fmt.Sprintf("llm-raw-%s.json", safe))
+	// 原始参数也属于敏感证据：与 WireRecorder 一样先清理密钥形态，再以 0600 请求创建。
+	// Windows 不执行 POSIX mode 语义；这里保证的是跨平台调用点不降级为 0644。
+	if err := os.WriteFile(rawFile, []byte(events.SanitizeReasoning(content)), 0600); err != nil {
+		return "", fmt.Errorf("写 %s: %w", rawFile, err)
+	}
+	return rawFile, nil
 }
 
 // trackTokens 追踪 LLM Token 使用。
@@ -289,15 +443,17 @@ func (g *GoalAgent) trackTokens(goalID string, response *llm.ChatResponse) {
 }
 
 // buildAlignAnalyzePrompt 构建 Align+Analyze 合并 prompt（R-350）。
+const alignDirectObjectNotice = "criteria 和 analysis 必须直接是 JSON 对象（{...}），不得是包含 JSON 的字符串，不得二次 JSON 编码。"
+
 func (g *GoalAgent) buildAlignAnalyzePrompt(goal string, ctx Context) string {
 	var b strings.Builder
 	b.WriteString(`你是 GoalOS 的目标理解引擎。你的职责是理解用户目标并结构化分析。
 
 ## 输出格式
-返回一个 JSON 对象，包含两个字段：
+调用 align_analyze 工具，参数包含两个字段：
 
 criteria: {
-  "goal_type": "code_generation" | "data_analysis" | "research" | "content_creation" | "automation" | "other",
+  "goal_type": "code_generation" | "data_analysis" | "research" | "content_creation" | "automation" | "generic",
   "success_definition": "用自然语言描述什么叫成功完成此目标",
   "acceptance_criteria": ["可验证的验收条件1", "条件2"],
   "constraints": ["约束条件（不能做什么）"],
@@ -315,7 +471,8 @@ analysis: {
 }
 
 ## 核心约束
-- 只输出 JSON。不输出额外文字`)
+- ` + alignDirectObjectNotice + `
+- 必须调用 align_analyze 工具。不输出额外文字`)
 	if ctx.AnchorCheck {
 		b.WriteString("\n- GoalAnchor 激活：请对照原始目标检查是否偏离")
 	}
@@ -323,57 +480,35 @@ analysis: {
 	return b.String()
 }
 
-// parseAlignAnalyzeResponse 解析 Align+Analyze 合并响应。
-func (g *GoalAgent) parseAlignAnalyzeResponse(response string) (*alignAnalyzeResult, error) {
-	jsonStr := response
-	if idx := strings.Index(jsonStr, "{"); idx != -1 {
-		jsonStr = jsonStr[idx:]
-	}
-	if idx := strings.LastIndex(jsonStr, "}"); idx != -1 {
-		jsonStr = jsonStr[:idx+1]
-	}
-
-	var parsed struct {
-		Criteria struct {
-			GoalType           string   `json:"goal_type"`
-			SuccessDefinition  string   `json:"success_definition"`
-			AcceptanceCriteria []string `json:"acceptance_criteria"`
-			Constraints        []string `json:"constraints"`
-			MustHave           []string `json:"must_have"`
-			Complexity         string   `json:"complexity"`
-		} `json:"criteria"`
-		Analysis struct {
-			Complexity           string   `json:"complexity"`
-			RequiredCapabilities []string `json:"required_capabilities"`
-			SuggestedFlow        string   `json:"suggested_flow"`
-			RiskAssessment       string   `json:"risk_assessment"`
-			EstimatedSteps       int      `json:"estimated_steps"`
-			Reasoning            string   `json:"reasoning"`
-		} `json:"analysis"`
-	}
-
-	if err := json.Unmarshal([]byte(jsonStr), &parsed); err != nil {
+// parseAlignAnalyzeResponse 解析 align_analyze 的直接 JSON 对象参数。
+func (g *GoalAgent) parseAlignAnalyzeResponse(arguments string) (*alignAnalyzeResult, error) {
+	var parsed llm.AlignAnalyzeParams
+	if err := json.Unmarshal([]byte(arguments), &parsed); err != nil {
 		return nil, fmt.Errorf("Align+Analyze JSON 解析失败: %w", err)
 	}
 
-	return &alignAnalyzeResult{
-		Criteria: &CompletionCriteria{
+	result := &alignAnalyzeResult{}
+	if parsed.Criteria != nil {
+		result.Criteria = &CompletionCriteria{
 			GoalType:           parsed.Criteria.GoalType,
 			SuccessDefinition:  parsed.Criteria.SuccessDefinition,
 			AcceptanceCriteria: parsed.Criteria.AcceptanceCriteria,
 			Constraints:        parsed.Criteria.Constraints,
 			MustHave:           parsed.Criteria.MustHave,
 			Complexity:         parsed.Criteria.Complexity,
-		},
-		Analysis: &TaskAnalysis{
+		}
+	}
+	if parsed.Analysis != nil {
+		result.Analysis = &TaskAnalysis{
 			Complexity:           parsed.Analysis.Complexity,
 			RequiredCapabilities: parsed.Analysis.RequiredCapabilities,
 			SuggestedFlow:        parsed.Analysis.SuggestedFlow,
 			RiskAssessment:       parsed.Analysis.RiskAssessment,
 			EstimatedSteps:       parsed.Analysis.EstimatedSteps,
 			Reasoning:            parsed.Analysis.Reasoning,
-		},
-	}, nil
+		}
+	}
+	return result, nil
 }
 
 // [DELETED] fallbackCriteria — 已删除。原函数存在致命 bug（递归调用自身导致栈溢出），

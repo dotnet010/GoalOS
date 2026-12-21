@@ -90,11 +90,19 @@ llm:
   model: qwen3.6-flash
   api_key: "sk-..."         # API key directly in config
   base_url: https://your-llm-api.com/v1
-  max_tokens: 65536
+  tools: true
+  max_tokens: 16384       # Explicit recommended starting point for the validated local lane
+  plan_timeout: 600s      # Explicit Plan-stage budget
 
 # Hot-reload — no daemon restart needed
 # curl -X POST http://localhost:18920/api/system/reload
 ```
+
+`tools: true` explicitly declares that the configured endpoint supports standard tool calling for Align/Analyze/Plan; it is not an automatic capability probe. When upgrading from an earlier release, add it immediately below `base_url` for a primary LLM using `base_url` (or Ollama) and for `multi_llm.providers[1]`. Otherwise startup and reload validation reject the configuration. If the endpoint does not support tools, leave this disabled and use a tool-capable endpoint instead.
+
+The in-memory `Default()`, missing-file load path, and generated-file writer use `max_tokens: 16384` and `plan_timeout: 600s`. The writer renders these fields from the same `Default()` values. For the validated local qwen3.8 / `num_ctx=32768` lane, the recommended starting point is 16384 / 600s, not a universal model limit or a latency guarantee.
+
+For local Ollama planning, a fixed model-level `num_ctx` in a derived model is required; do not rely on an ambient `OLLAMA_CONTEXT_LENGTH` or assume that the base model retains a derived setting. See [LLM Operations](LLM-OPERATIONS.md) for the Modelfile steps and the machine-specific 262144 versus 32768 Plan timings.
 
 ### Multi-Model Verification
 
