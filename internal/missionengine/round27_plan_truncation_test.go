@@ -15,7 +15,7 @@ import (
 
 const round27ValidPlanArguments = `{"nodes":[{"id":"1","type":"mission","description":"offline synthetic node","action_type":"shell.execute","target":"printf offline"}],"edges":[]}`
 
-func round27PlanWithFaux(t *testing.T, response llm.ChatResponse) (*MissionGraph, error, *faux.Provider) {
+func round27PlanWithFaux(t *testing.T, response llm.ChatResponse) (*MissionGraph, *faux.Provider, error) {
 	t.Helper()
 	provider := faux.New(faux.Static(response))
 	agent := NewGoalAgent(&round27CompleterClient{completer: provider})
@@ -23,7 +23,7 @@ func round27PlanWithFaux(t *testing.T, response llm.ChatResponse) (*MissionGraph
 		GoalID:   "round27-offline-truncation",
 		GoalText: "offline truncation classification",
 	})
-	return graph, err, provider
+	return graph, provider, err
 }
 
 type round27CompleterClient struct {
@@ -115,7 +115,7 @@ func TestRound27PlanResponseTruncatedFaux(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			graph, err, provider := round27PlanWithFaux(t, test.response)
+			graph, provider, err := round27PlanWithFaux(t, test.response)
 			round27AssertPlanOutcome(t, graph, err, provider, test.wantGraph, test.wantTruncated)
 		})
 	}
@@ -183,7 +183,7 @@ func TestRound27PlanResponseTruncatedSealedReplay(t *testing.T) {
 					TotalTokens: sealed.Usage.TotalTokens,
 				},
 			}
-			graph, planErr, provider := round27PlanWithFaux(t, response)
+			graph, provider, planErr := round27PlanWithFaux(t, response)
 			round27AssertPlanOutcome(t, graph, planErr, provider, false, true)
 		})
 	}

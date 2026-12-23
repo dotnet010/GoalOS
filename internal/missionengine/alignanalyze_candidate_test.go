@@ -124,25 +124,6 @@ func buildAlignFlatPrompt(goal string, ctx Context) string {
 	return prompt + "\n"
 }
 
-func parseAlignFlatArguments(arguments string) (*llm.AlignAnalyzeParams, error) {
-	var flat alignFlatParams
-	if err := json.Unmarshal([]byte(arguments), &flat); err != nil {
-		return nil, fmt.Errorf("压平 Align+Analyze JSON 解析失败: %w", err)
-	}
-	return &llm.AlignAnalyzeParams{
-		Criteria: &llm.AlignAnalyzeCriteria{
-			GoalType: flat.CriteriaGoalType, SuccessDefinition: flat.CriteriaSuccessDefinition,
-			AcceptanceCriteria: flat.CriteriaAcceptanceCriteria, Constraints: flat.CriteriaConstraints,
-			MustHave: flat.CriteriaMustHave, Complexity: flat.CriteriaComplexity,
-		},
-		Analysis: &llm.AlignAnalyzeAnalysis{
-			Complexity: flat.AnalysisComplexity, RequiredCapabilities: flat.AnalysisRequiredCapabilities,
-			SuggestedFlow: flat.AnalysisSuggestedFlow, RiskAssessment: flat.AnalysisRiskAssessment,
-			EstimatedSteps: flat.AnalysisEstimatedSteps, Reasoning: flat.AnalysisReasoning,
-		},
-	}, nil
-}
-
 // coerceAlignNestedJSON 是候选 C 的探针实现；未被 A/B 或生产 parser 隐式调用。
 func coerceAlignNestedJSON(arguments string, schema jsonschema.Definition) (string, []string, error) {
 	if len(arguments) > alignCoercionMaxBytes {
