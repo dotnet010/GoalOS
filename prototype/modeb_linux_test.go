@@ -424,6 +424,14 @@ func modeBProbeGrandchild() {
 //   socketpair-inet=DENIED 13 / unix-loop=OK / dyn-bin=OK / symlink-escape=DENIED 13 /
 //   grandchild=DENIED 13（TSYNC+landlock 继承）
 func TestModeB_Spike(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skipf("模式 B spike 不可用（GOARCH=%s——R-1452 合法先红形态）", runtime.GOARCH)
+	}
+	// 与 internal/runtime.modeBAvailable 同规：VERSION=1 只查 ABI，不创建规则集。
+	_, abi, errno := syscall.Syscall(sysLandlockCreateRuleset, 0, 0, 1)
+	if errno != 0 || abi < 1 {
+		t.Skipf("模式 B spike 不可用（landlock ABI=%d errno=%v——R-1452 合法先红形态）", abi, errno)
+	}
 	self, _ := os.Executable()
 	ws := t.TempDir()
 	tmpD := t.TempDir()
