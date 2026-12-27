@@ -124,7 +124,7 @@ func guardHasScanBudget(t *testing.T) bool {
 	if cfg == nil {
 		return false
 	}
-	typ := reflect.TypeOf(*cfg)
+	typ := reflect.TypeOf(cfg).Elem()
 	f, ok := typ.FieldByName("Guard")
 	if !ok || f.Type.Kind() != reflect.Struct {
 		return false

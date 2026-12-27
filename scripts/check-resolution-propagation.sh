@@ -131,6 +131,18 @@ log_verbose() { [ "$VERBOSE" = true ] && echo -e "  ${YELLOW}[verbose]${NC} $*" 
 log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 log_success() { echo -e "${GREEN}[OK]${NC} $*"; }
 
+# 清理不得覆盖业务退出码：原状态非零时保留；原状态为 0 时清理失败才升级为 2。
+cleanup_with_status() {
+    local path="$1" intended="$2"
+    if ! rm -f "$path"; then
+        log_error "临时文件清理失败: $path"
+        if [ "$intended" -eq 0 ]; then
+            return 2
+        fi
+    fi
+    return "$intended"
+}
+
 # =============================================================================
 # 函数: usage
 # 用途: 输出帮助文本。任何 --help 或非法参数触发。
@@ -329,16 +341,33 @@ check_layer1() {
                 fi
 
                 CHECKS_TOTAL=$((CHECKS_TOTAL + 1))
-                log_verbose "  检查: grep -q '$current_r' '$fp'"
+                log_verbose "  检查: grep -qF -- '$current_r' '$fp'"
 
-                if grep -q "$current_r" "$fp" 2>/dev/null; then
-                    echo -e "  ${GREEN}✅${NC} $current_r → $(basename "$fp")"
-                    LAYER1_PASS=$((LAYER1_PASS + 1))
-                else
-                    echo -e "  ${RED}❌${NC} $current_r → $(basename "$fp") — ${RED}修改记录未引用 $current_r${NC}"
-                    FAILED=$((FAILED + 1))
-                    LAYER1_FAIL=$((LAYER1_FAIL + 1))
+                local grep_rc=0 grep_err
+                grep_err=$(mktemp)
+                if [ -z "$grep_err" ] || [ ! -f "$grep_err" ]; then
+                    log_error "无法创建层1错误临时文件"
+                    return 2
                 fi
+                grep -qF -- "$current_r" "$fp" 2> "$grep_err" || grep_rc=$?
+                case "$grep_rc" in
+                    0)
+                        echo -e "  ${GREEN}✅${NC} $current_r → $(basename "$fp")"
+                        LAYER1_PASS=$((LAYER1_PASS + 1))
+                        ;;
+                    1)
+                        echo -e "  ${RED}❌${NC} $current_r → $(basename "$fp") — ${RED}修改记录未引用 $current_r${NC}"
+                        FAILED=$((FAILED + 1))
+                        LAYER1_FAIL=$((LAYER1_FAIL + 1))
+                        ;;
+                    *)
+                        cat "$grep_err" >&2
+                        rm -f "$grep_err"
+                        log_error "层1读取失败: $current_r -> $fp"
+                        return 2
+                        ;;
+                esac
+                rm -f "$grep_err"
             done
             log_verbose "  $current_r: 检查了 $file_count 个文件"
             current_r=""
@@ -389,7 +418,7 @@ check_layer2() {
     local rules_file
     rules_file=$(mktemp)
     # shellcheck disable=SC2064
-    trap "rm -f '$rules_file'" EXIT
+    trap "cleanup_with_status '$rules_file' \$?" EXIT
 
     log_info "── ${BOLD}层2: 正文内容一致性${NC}（文档正文满足 verify 规则）──"
     log_info "  规则: must_exist 模式在正文中必须存在 / must_not_exist 模式在正文中禁止出现"
@@ -478,53 +507,89 @@ check_layer2() {
 
 _check_must_not_exist() {
     local rid="$1" pat="$2" fp="$3" rsn="$4"
-    local body_start body_matches
+    local body_start body_matches body_file err rc
 
-    # 提取正文起始行（跳过修改记录）
-    body_start=$(extract_body_start "$fp")
+    rc=0
+    body_start=$(extract_body_start "$fp") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log_error "读取正文失败（提取正文起始行）: $fp"
+        return 2
+    fi
     log_verbose "  正文起始行: $body_start（跳过修改记录区域）"
     log_verbose "  执行: tail -n +$body_start '$fp' | grep -nE '$pat'"
 
-    # 在正文中搜索
-    body_matches=$(tail -n +"$body_start" "$fp" | grep -nE "$pat" 2>/dev/null || true)
-
-    if [ -n "$body_matches" ]; then
-        echo -e "  ${RED}❌${NC} $rid → $(basename "$fp"): ${RED}禁止模式仍存在（正文）${NC}"
-        echo "     模式: $pat"
-        [ -n "$rsn" ] && echo "     原因: $rsn"
-        echo "     正文行号(从第${body_start}行起):"
-        echo "$body_matches" | head -3 | while IFS= read -r match_line; do
-            echo "       → $match_line"
-        done
-        FAILED=$((FAILED + 1))
-        LAYER2_FAIL=$((LAYER2_FAIL + 1))
-    else
-        local reason_str=""
-        [ -n "$rsn" ] && reason_str=" — $rsn"
-        echo -e "  ${GREEN}✅${NC} $rid → $(basename "$fp"): 禁止模式已清除$reason_str"
-        LAYER2_PASS=$((LAYER2_PASS + 1))
+    body_file=$(mktemp)
+    err=$(mktemp)
+    rc=0
+    tail -n +"$body_start" "$fp" > "$body_file" 2> "$err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$err" >&2
+        rm -f "$body_file" "$err"
+        log_error "读取正文失败: $fp"
+        return 2
     fi
+    rc=0
+    body_matches=$(grep -nE -- "$pat" "$body_file" 2> "$err") || rc=$?
+    case "$rc" in
+        0)
+            echo -e "  ${RED}❌${NC} $rid → $(basename "$fp"): ${RED}禁止模式仍存在（正文）${NC}"
+            echo "     模式: $pat"
+            [ -n "$rsn" ] && echo "     原因: $rsn"
+            echo "     正文行号(从第${body_start}行起):"
+            printf '%s\n' "$body_matches" | sed -n '1,3p' | while IFS= read -r match_line; do
+                echo "       → $match_line"
+            done
+            FAILED=$((FAILED + 1))
+            LAYER2_FAIL=$((LAYER2_FAIL + 1))
+            ;;
+        1)
+            local reason_str=""
+            [ -n "$rsn" ] && reason_str=" — $rsn"
+            echo -e "  ${GREEN}✅${NC} $rid → $(basename "$fp"): 禁止模式已清除$reason_str"
+            LAYER2_PASS=$((LAYER2_PASS + 1))
+            ;;
+        *)
+            cat "$err" >&2
+            rm -f "$body_file" "$err"
+            log_error "正文模式执行失败: $rid ($pat)"
+            return 2
+            ;;
+    esac
+    rm -f "$body_file" "$err"
 }
 
 # ─── 层2 子函数: _check_must_exist ───
 
 _check_must_exist() {
     local rid="$1" pat="$2" fp="$3" rsn="$4"
+    local err rc
 
     log_verbose "  执行: grep -qE '$pat' '$fp'"
-
-    if grep -qE "$pat" "$fp" 2>/dev/null; then
-        local reason_str=""
-        [ -n "$rsn" ] && reason_str=" — $rsn"
-        echo -e "  ${GREEN}✅${NC} $rid → $(basename "$fp"): 必需内容已存在$reason_str"
-        LAYER2_PASS=$((LAYER2_PASS + 1))
-    else
-        echo -e "  ${RED}❌${NC} $rid → $(basename "$fp"): ${RED}必需内容缺失${NC}"
-        echo "     模式: $pat"
-        [ -n "$rsn" ] && echo "     原因: $rsn"
-        FAILED=$((FAILED + 1))
-        LAYER2_FAIL=$((LAYER2_FAIL + 1))
-    fi
+    err=$(mktemp)
+    rc=0
+    grep -qE -- "$pat" "$fp" 2> "$err" || rc=$?
+    case "$rc" in
+        0)
+            local reason_str=""
+            [ -n "$rsn" ] && reason_str=" — $rsn"
+            echo -e "  ${GREEN}✅${NC} $rid → $(basename "$fp"): 必需内容已存在$reason_str"
+            LAYER2_PASS=$((LAYER2_PASS + 1))
+            ;;
+        1)
+            echo -e "  ${RED}❌${NC} $rid → $(basename "$fp"): ${RED}必需内容缺失${NC}"
+            echo "     模式: $pat"
+            [ -n "$rsn" ] && echo "     原因: $rsn"
+            FAILED=$((FAILED + 1))
+            LAYER2_FAIL=$((LAYER2_FAIL + 1))
+            ;;
+        *)
+            cat "$err" >&2
+            rm -f "$err"
+            log_error "必需模式执行失败: $rid ($pat) -> $fp"
+            return 2
+            ;;
+    esac
+    rm -f "$err"
 }
 
 # =============================================================================
@@ -536,16 +601,43 @@ _check_must_exist() {
 
 build_exempt_nums() {
     local yaml="$1" out="$2"
-    # 只提取"声明部分"——'R-NNN: 空号' / 'R-NNN~R-MMM: 空号'。
-    # 注释行中上下文提及的编号（如"合并到 R-394"、"R-780~R-785 中间"、
-    # 政策行"# R-543 编号纪律"）不得纳入豁免集合（R-1052 精确化）。
-    grep '^  #' "$yaml" | grep -oE 'R-[0-9]+(~R-[0-9]+)?: 空号' | grep -oE 'R-[0-9]+' | sed 's/^R-//' > "$out"
-    grep '^  #' "$yaml" | grep -oE 'R-[0-9]+~R-[0-9]+: 空号' | grep -oE 'R-[0-9]+~R-[0-9]+' | while IFS='~' read -r ra rb; do
-        local a b
-        a="${ra#R-}"; b="${rb#R-}"
-        seq "$a" "$b" >> "$out"
-    done
-    sort -n -u "$out" -o "$out"
+    local raw err rc
+    raw=$(mktemp)
+    err=$(mktemp)
+    # 单 awk 直接读 YAML：无匹配=合法空集，读取/区间错误=脚本错误 exit 2。
+    rc=0
+    awk '
+        /^  #/ {
+            if (match($0, /R-[0-9]+(~R-[0-9]+)?: 空号/)) {
+                token = substr($0, RSTART, RLENGTH)
+                if (token ~ /~/) {
+                    split(token, parts, /~/)
+                    first = substr(parts[1], 3) + 0
+                    last = substr(parts[2], 3) + 0
+                    if (last < first || last - first > 10000) {
+                        print "invalid empty-number range: " token > "/dev/stderr"
+                        exit 2
+                    }
+                    for (n = first; n <= last; n++) print n
+                } else {
+                    print substr(token, 3) + 0
+                }
+            }
+        }
+    ' "$yaml" > "$raw" 2> "$err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$err" >&2
+        rm -f "$raw" "$err"
+        return 2
+    fi
+    rc=0
+    sort -n -u "$raw" -o "$out" 2> "$err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$err" >&2
+        rm -f "$raw" "$err"
+        return 2
+    fi
+    rm -f "$raw" "$err"
 }
 
 # =============================================================================
@@ -587,7 +679,7 @@ check_s_token_coverage() {
     fi
 
     result=$("$toolcheck_bin" stoken "$yaml")
-    rm -f "$toolcheck_bin"
+    cleanup_with_status "$toolcheck_bin" 0
 
     if [ -z "$result" ]; then
         log_error "S-token 机检: toolcheck 无输出（脚本错误）"
@@ -643,66 +735,156 @@ check_ghost_resolutions() {
     log_info "── ${BOLD}幽灵决议检测${NC}（文档引用的 R-xxx 必须在 resolutions.yaml 中存在）──"
     log_info ""
 
-    # Step 1: 从 resolutions.yaml 提取所有有效 R-xxx 编号
-    local valid_resolutions
-    valid_resolutions=$(mktemp)
-    # 提取纪律（PM 指令 2026-09-10 ①）：正则**定死** `R-[0-9]+`，由 sed 精确剥离前缀——
-    # 不用二次 `grep -oE '[0-9]+'`（locale 敏感的越界匹配面，见文首纪律注释）。
-    sed -nE 's/^ *R-([0-9]+):.*/\1/p' "$yaml" | sort -n | uniq > "$valid_resolutions"
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    [ -n "$tmpdir" ] && [ -d "$tmpdir" ] || { log_error "无法创建幽灵检测临时目录"; return 2; }
+    local valid_resolutions="$tmpdir/valid.txt"
+    local exempt_nums="$tmpdir/exempt.txt"
+    local candidates="$tmpdir/candidates.nul"
+    local filtered="$tmpdir/filtered.nul"
+    local all_refs="$tmpdir/all-refs.txt"
+    local err="$tmpdir/error.log"
 
-    # 空号豁免集合（R-1049-1 延伸）：仅从"空号"注释行提取——单号 + R-a~R-b 区间展开
-    local exempt_nums
-    exempt_nums=$(mktemp)
-    build_exempt_nums "$yaml" "$exempt_nums"
+    # Step 1：已注册编号与空号集合均直接读文件，任何读取失败都必须 exit 2。
+    local rc=0
+    awk 'match($0, /^ *R-[0-9]+:/) { token = substr($0, RSTART, RLENGTH); sub(/^ */, "", token); sub(/:$/, "", token); print substr(token, 3) + 0 }' \
+        "$yaml" > "$valid_resolutions" 2> "$err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$err" >&2
+        rm -rf "$tmpdir"
+        return 2
+    fi
+    rc=0
+    sort -n -u "$valid_resolutions" -o "$valid_resolutions" 2> "$err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$err" >&2
+        rm -rf "$tmpdir"
+        return 2
+    fi
+    rc=0
+    build_exempt_nums "$yaml" "$exempt_nums" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rm -rf "$tmpdir"
+        return 2
+    fi
 
-    # Step 2: 扫描所有文档中的 R-xxx 引用（排除 resolutions.yaml 自身和 check script）
-    # 豁免目录（S-47, R-1242）: test/fixtures/ 注入样本为自由文本，与 R-[0-9]+ 决议编号空间结构性冲突
-    local all_refs
-    all_refs=$(mktemp)
+    # Step 2：NUL 候选清单 + 明确既有排除项；不得新增目录/报告名通配剪枝。
+    rc=0
     find "$DOC_DIR" "$REPO_DIR" \( -path "*/test/fixtures/*" -prune \) -o \
-        \( -name "*.md" -o -name "*.yaml" \) ! -name "*.bak.md" -print 2>/dev/null | \
-        grep -v "resolutions.yaml" | \
-        grep -v "会议纪要.md" | \
-        xargs grep -ohE 'R-[0-9]+' 2>/dev/null | \
-        sed 's/^R-//' | sort -n | uniq > "$all_refs"
-
-    # Step 3: 找出在文档中被引用但不在 resolutions.yaml 中的 R-xxx
-    local ghost_count=0
-    while IFS= read -r num; do
-        if ! grep -q "^$num$" "$valid_resolutions" 2>/dev/null; then
-            # R-1~R-393: 预 v0.2.0 决议——在会议纪要中，合法
-            if [ "$num" -le 393 ]; then
-                continue
-            fi
-            # R-508: 空决议（files:[]），合法
-            if [ "$num" = "508" ]; then
-                continue
-            fi
-            # 检查是否在注释的空号集合中（仅注释行+空号标记；区间已展开为逐号集合）
-            if grep -q "^$num$" "$exempt_nums" 2>/dev/null; then
-                log_verbose "R-$num: 空号区间内——已注释"
-                continue
-            fi
-
-            # 幽灵决议！
-            ghost_count=$((ghost_count + 1))
-            # 找到引用此编号的文档
-            local ref_files
-            ref_files=$(find "$DOC_DIR" "$REPO_DIR" \( -path "*/test/fixtures/*" -prune \) -o \
-                \( -name "*.md" ! -name "*.bak.md" -print \) 2>/dev/null | \
-                xargs grep -l "R-$num" 2>/dev/null | head -3 | tr '\n' ' ')
-            echo -e "  ${RED}❌ R-$num${NC}: ${RED}幽灵决议${NC}——被文档引用但不在 resolutions.yaml 中"
-            echo "     引用文件: $ref_files"
-            FAILED=$((FAILED + 1))
-            GHOST_FAIL=$((GHOST_FAIL + 1))
+        \( -name "*.md" -o -name "*.yaml" \) ! -name "*.bak.md" -print0 > "$candidates" 2> "$err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$err" >&2
+        rm -rf "$tmpdir"
+        return 2
+    fi
+    : > "$filtered"
+    local fp candidate_count=0
+    while IFS= read -r -d '' fp; do
+        case "$fp" in
+            */test/fixtures/*|*/resolutions.yaml|*/会议纪要.md|*.bak.md) continue ;;
+        esac
+        if ! printf '%s\0' "$fp" >> "$filtered"; then
+            log_error "写入候选文件失败: $fp"
+            rm -rf "$tmpdir"
+            return 2
         fi
+        candidate_count=$((candidate_count + 1))
+    done < "$candidates"
+    if [ "$candidate_count" -eq 0 ]; then
+        log_error "幽灵检测候选文件为空（全量扫描不得退化为零命中）"
+        rm -rf "$tmpdir"
+        return 2
+    fi
+
+    # awk 无匹配也 exit 0；xargs/awk 的真实读取错误则原样打印并 exit 2。
+    rc=0
+    xargs -0 awk '
+        {
+            rest = $0
+            while (match(rest, /R-[0-9]+/)) {
+                token = substr(rest, RSTART, RLENGTH)
+                print substr(token, 3) + 0
+                rest = substr(rest, RSTART + RLENGTH - 1)
+            }
+        }
+    ' < "$filtered" > "$tmpdir/refs.raw" 2> "$err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$err" >&2
+        rm -rf "$tmpdir"
+        return 2
+    fi
+    rc=0
+    sort -n -u "$tmpdir/refs.raw" -o "$all_refs" 2> "$err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$err" >&2
+        rm -rf "$tmpdir"
+        return 2
+    fi
+
+    # Step 3：逐个分类。grep=1 仅表示不存在；grep>=2 是脚本错误。
+    local ghost_count=0 num ref_files
+    while IFS= read -r num; do
+        case "$num" in
+            ''|*[!0-9]*)
+                log_error "非法决议编号 token: $num"
+                rm -rf "$tmpdir"
+                return 2
+                ;;
+        esac
+        rc=0
+        grep -q "^$num$" "$valid_resolutions" 2> "$err" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            continue
+        elif [ "$rc" -gt 1 ]; then
+            cat "$err" >&2
+            rm -rf "$tmpdir"
+            return 2
+        fi
+        if [ "$num" -le 393 ] || [ "$num" = "508" ]; then
+            continue
+        fi
+        rc=0
+        grep -q "^$num$" "$exempt_nums" 2> "$err" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            log_verbose "R-$num: 空号区间内——已注释"
+            continue
+        elif [ "$rc" -gt 1 ]; then
+            cat "$err" >&2
+            rm -rf "$tmpdir"
+            return 2
+        fi
+
+        ghost_count=$((ghost_count + 1))
+        rc=0
+        xargs -0 awk -v wanted="$num" '
+            {
+                rest = $0
+                while (match(rest, /R-[0-9]+/)) {
+                    token = substr(rest, RSTART, RLENGTH)
+                    value = substr(token, 3) + 0
+                    if (value == wanted && !seen[FILENAME]++) {
+                        print FILENAME
+                        next
+                    }
+                    rest = substr(rest, RSTART + RLENGTH - 1)
+                }
+            }
+        ' < "$filtered" > "$tmpdir/ref-files.txt" 2> "$err" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            cat "$err" >&2
+            rm -rf "$tmpdir"
+            return 2
+        fi
+        ref_files=$(sed -n '1,3p' "$tmpdir/ref-files.txt" | tr '\n' ' ')
+        echo -e "  ${RED}❌ R-$num${NC}: ${RED}幽灵决议${NC}——被文档引用但不在 resolutions.yaml 中"
+        echo "     引用文件: $ref_files"
+        FAILED=$((FAILED + 1))
+        GHOST_FAIL=$((GHOST_FAIL + 1))
     done < "$all_refs"
 
-    # 注册条目数在临时文件删除前统计（R-1049-3 修正：不得在 rm -f 之后读取）
     local registered_count
-    registered_count=$(grep -cE '^[0-9]+$' "$valid_resolutions" 2>/dev/null || echo 0)
-
-    rm -f "$valid_resolutions" "$all_refs" "$exempt_nums"
+    registered_count=$(awk 'END { print NR }' "$valid_resolutions")
+    rm -rf "$tmpdir"
 
     if [ "$ghost_count" -eq 0 ]; then
         echo -e "  ${GREEN}✅${NC} 幽灵决议检测通过——所有文档引用的 R-xxx 均在 resolutions.yaml 中有定义"

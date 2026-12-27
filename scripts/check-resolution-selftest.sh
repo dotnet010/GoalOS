@@ -1,0 +1,213 @@
+#!/bin/bash
+# 真实 check-resolution-propagation.sh 的小型全工作区反例集。
+set -euo pipefail
+export LC_ALL=C
+export LANG=C
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
+TMP_ROOT=$(mktemp -d)
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+fail() {
+    echo "[RESOLUTION-SELFTEST-FAIL] $*" >&2
+    exit 1
+}
+
+make_fixture() {
+    local root="$1"
+    mkdir -p "$root/GoalOS/scripts/toolcheck" "$root/GoalOS/vendor/gopkg.in/yaml.v3" "$root/开发文档"
+    cp "$SCRIPT_DIR/check-resolution-propagation.sh" "$root/GoalOS/scripts/"
+    cp "$REPO_DIR/go.mod" "$root/GoalOS/go.mod"
+    cp "$REPO_DIR/vendor/modules.txt" "$root/GoalOS/vendor/modules.txt"
+    cp "$REPO_DIR/vendor/gopkg.in/yaml.v3"/*.go "$root/GoalOS/vendor/gopkg.in/yaml.v3/"
+    cp "$REPO_DIR/scripts/toolcheck"/*.go "$root/GoalOS/scripts/toolcheck/"
+}
+
+write_resolutions() {
+    local root="$1" empty_comments="$2" verify="$3" file_target="${4:-PROGRESS.md}"
+    local tokens="" i
+    for i in $(seq 1 48); do tokens="$tokens S-$(printf '%02d' "$i")"; done
+    for i in $(seq 1 39); do tokens="$tokens S'-$(printf '%02d' "$i")"; done
+    {
+        printf 'resolutions:\n'
+        if [ "$empty_comments" != "yes" ]; then
+            printf '  # R-3291: 空号——历史行号锚点误写\n'
+            printf '  # R-999999: 空号——已退役受控幽灵测试编号\n'
+        fi
+        printf '  R-394:\n'
+        printf '    desc: "%s"\n' "$tokens"
+        if [ -n "$verify" ]; then
+            if [ "$file_target" = "NONE" ]; then
+                printf '    files: []\n'
+            else
+                printf '    files: [%s]\n' "$file_target"
+            fi
+            printf '    verify:\n%s\n        reason: ["selftest"]\n' "$verify"
+        else
+            printf '    files: []\n'
+        fi
+    } > "$root/GoalOS/resolutions.yaml"
+}
+
+run_expect() {
+    local expected="$1" root="$2" label="$3"
+    shift 3
+    local log="$root/result.log" rc=0
+    (cd "$root/GoalOS" && bash scripts/check-resolution-propagation.sh "$@") >"$log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$expected" ]; then
+        cat "$log" >&2
+        fail "$label: exit=$rc expected=$expected"
+    fi
+    cases=$((cases + 1))
+}
+
+deny_file() {
+    local target="$1"
+    use_icacls=false
+    if command -v icacls >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
+        use_icacls=true
+        MSYS_NO_PATHCONV=1 icacls "$(LC_ALL=C.UTF-8 cygpath -w "$target")" /deny 'Everyone:R' >/dev/null || fail "unable to deny fixture read: $target"
+    else
+        chmod 000 "$target"
+    fi
+}
+
+restore_file() {
+    local target="$1"
+    if [ "$use_icacls" = true ]; then
+        MSYS_NO_PATHCONV=1 icacls "$(LC_ALL=C.UTF-8 cygpath -w "$target")" /reset >/dev/null || fail "unable to reset fixture ACL: $target"
+    else
+        chmod 600 "$target"
+    fi
+}
+
+assert_unreadable() {
+    local target="$1"
+    if head -c 1 "$target" >/dev/null 2>&1; then
+        restore_file "$target"
+        fail "unreadable precondition not met: $target"
+    fi
+}
+
+run_denied() {
+    local expected="$1" root="$2" label="$3"
+    local rc=0
+    deny_file "$root/开发文档/PROGRESS.md"
+    assert_unreadable "$root/开发文档/PROGRESS.md"
+    (cd "$root/GoalOS" && bash scripts/check-resolution-propagation.sh) >"$root/result.log" 2>&1 || rc=$?
+    restore_file "$root/开发文档/PROGRESS.md"
+    if [ "$rc" -ne "$expected" ]; then
+        cat "$root/result.log" >&2
+        fail "$label: exit=$rc expected=$expected"
+    fi
+    cases=$((cases + 1))
+    read_errors=$((read_errors + 1))
+}
+
+cases=0
+read_errors=0
+pattern_errors=0
+ghost_removals=0
+
+# 空格路径 + 两个精确空号 + 完整脚本其他阶段。
+root="$TMP_ROOT/whitespace-exemptions"
+make_fixture "$root"
+write_resolutions "$root" no ""
+mkdir -p "$root/开发文档/移植Pi LLM层到Go"
+printf '# historical\n---\nR-3291 R-999999\n' > "$root/开发文档/移植Pi LLM层到Go/historical report.md"
+run_expect 0 "$root" "whitespace and exact empty-number exemptions"
+grep -q '模式: 全量（工作区布局）' "$root/result.log" || fail "full workspace mode not asserted"
+
+# 未注册新号与 token 前缀不得被既有空号遮蔽。
+for token in R-999998 R-32910; do
+    root="$TMP_ROOT/fresh-$token"
+    make_fixture "$root"
+    write_resolutions "$root" no ""
+    printf '# fixture\n---\n%s\n' "$token" > "$root/开发文档/PROGRESS.md"
+    run_expect 1 "$root" "fresh ghost $token"
+    grep -q "$token" "$root/result.log" || fail "missing ghost token in output: $token"
+done
+
+# 零空号注释是合法输入，不得被 pipefail 杀死。
+root="$TMP_ROOT/zero-empty-comments"
+make_fixture "$root"
+write_resolutions "$root" yes ""
+printf '# fixture\n---\nR-394\n' > "$root/开发文档/PROGRESS.md"
+run_expect 0 "$root" "zero empty-number comments"
+
+# 候选读取失败必须 exit 2（仅对测试文件临时拒绝读取，并在断言后恢复）。
+root="$TMP_ROOT/unreadable-candidate"
+make_fixture "$root"
+write_resolutions "$root" no ""
+printf 'R-999998\n' > "$root/开发文档/PROGRESS.md"
+run_denied 2 "$root" "unreadable candidate"
+
+# must_exist / must_not_exist 的 ERE 执行错误必须 exit 2，不能伪装为缺失或清除。
+for rule_kind in must_exist must_not_exist; do
+    root="$TMP_ROOT/$rule_kind-error"
+    make_fixture "$root"
+    write_resolutions "$root" no "      - $rule_kind: [\"(\"]"
+    printf '# fixture\n---\nR-394 content\n' > "$root/开发文档/PROGRESS.md"
+    run_expect 2 "$root" "$rule_kind execution error"
+    pattern_errors=$((pattern_errors + 1))
+done
+
+# 逐个移除单个空号，保留另一个：对应编号必须重新成为幽灵（逐条反例）。
+for token in R-3291 R-999999; do
+    root="$TMP_ROOT/remove-$token"
+    make_fixture "$root"
+    write_resolutions "$root" no ""
+    grep -v "^  # $token:" "$root/GoalOS/resolutions.yaml" > "$root/GoalOS/resolutions.filtered"
+    mv "$root/GoalOS/resolutions.filtered" "$root/GoalOS/resolutions.yaml"
+    printf '# fixture\n---\nR-3291 R-999999\n' > "$root/开发文档/PROGRESS.md"
+    run_expect 1 "$root" "removed only $token exemption"
+    grep -q "$token" "$root/result.log" || fail "missing ghost after removing only $token"
+    other="R-3291"
+    [ "$token" = "R-3291" ] && other="R-999999"
+    if grep -q "❌ $other" "$root/result.log"; then
+        fail "other exemption was not preserved: $other"
+    fi
+    ghost_removals=$((ghost_removals + 1))
+done
+
+# Layer 1 读取失败必须 exit 2 并带层1标记。
+root="$TMP_ROOT/layer1-unreadable"
+make_fixture "$root"
+write_resolutions "$root" no "      - must_exist: [\"R-394\"]"
+printf '# fixture\n---\nR-394\n' > "$root/开发文档/PROGRESS.md"
+run_denied 2 "$root" "Layer 1 unreadable target"
+grep -q '层1读取失败' "$root/result.log" || fail "missing Layer 1 read-error marker"
+
+# Layer 2 两种规则读取失败必须 exit 2；files 为空避免层1先行短路。
+for rule_kind in must_exist must_not_exist; do
+    root="$TMP_ROOT/layer2-$rule_kind-unreadable"
+    make_fixture "$root"
+    write_resolutions "$root" no "      - $rule_kind: [\"R-394\"]"$'\n        in_file: PROGRESS.md' NONE
+    printf '# fixture\n---\nR-394\n' > "$root/开发文档/PROGRESS.md"
+    run_denied 2 "$root" "Layer 2 $rule_kind unreadable target"
+    if [ "$rule_kind" = must_exist ]; then
+        if ! grep -q '必需模式执行失败' "$root/result.log"; then
+            cat "$root/result.log" >&2
+            fail "missing must_exist read-error marker"
+        fi
+    else
+        if ! grep -q '读取正文失败' "$root/result.log"; then
+            cat "$root/result.log" >&2
+            fail "missing must_not_exist read-error marker"
+        fi
+    fi
+done
+
+# 全量零候选必须 exit 2。
+root="$TMP_ROOT/zero-candidates"
+make_fixture "$root"
+write_resolutions "$root" no ""
+run_expect 2 "$root" "zero full-workspace candidates"
+
+# 配置读取失败必须 exit 2。
+root="$TMP_ROOT/missing-yaml"
+make_fixture "$root"
+write_resolutions "$root" no ""
+run_expect 2 "$root" "missing resolutions YAML" "$root/GoalOS/definitely-missing.yaml"
+
+printf 'RESOLUTION_SELFTEST_PASS cases=%d ghost_removals=%d read_errors=%d pattern_errors=%d\n' "$cases" "$ghost_removals" "$read_errors" "$pattern_errors"

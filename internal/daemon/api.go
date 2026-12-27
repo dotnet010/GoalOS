@@ -875,7 +875,7 @@ func (h *Handler) SetWaitMoreHandler(f func(actionID string) (bool, int, bool)) 
 
 // IncrementConfigGeneration 配置代际自增（Reload 成功路径调用——R-1380 代际计数；
 // 初值=1（NewHandler 起步代际））。失败的重载不得自增（版本号=生效配置的身份）。
-func (h *Handler) IncrementConfigGeneration() { h.configGen.Add(1) }
+func (h *Handler) IncrementConfigGeneration() int64 { return h.configGen.Add(1) }
 
 // HandleSystemStatus 系统状态。GET /api/system/status。
 // v0.3.1 任务 5.5（04 §14.3）：runtime 块=tier/tier_label/reason/degraded/offline_capable

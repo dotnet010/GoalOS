@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -22,16 +23,16 @@ import (
 	"github.com/goalos/goalos/internal/contextengine"
 	"github.com/goalos/goalos/internal/daemon"
 	"github.com/goalos/goalos/internal/eventbus"
+	"github.com/goalos/goalos/internal/fd3"
 	"github.com/goalos/goalos/internal/governance"
 	"github.com/goalos/goalos/internal/healthcheck"
-	"github.com/goalos/goalos/internal/fd3"
 	"github.com/goalos/goalos/internal/llm"
-	"github.com/goalos/goalos/internal/network"
 	"github.com/goalos/goalos/internal/metrics"
 	"github.com/goalos/goalos/internal/missionengine"
+	"github.com/goalos/goalos/internal/network"
 	"github.com/goalos/goalos/internal/persona"
-	"github.com/goalos/goalos/internal/runtime/probe"
 	"github.com/goalos/goalos/internal/pluginrunner"
+	"github.com/goalos/goalos/internal/runtime/probe"
 	"github.com/goalos/goalos/internal/scheduler"
 	"github.com/goalos/goalos/internal/skills"
 	"github.com/goalos/goalos/internal/statestore"
@@ -136,15 +137,16 @@ func main() {
 
 	// TC-GL-006: GoalRunner per-Goal 执行控制。v0.1.1 fix: per-Goal PipelineRunner 避免跨 Goal 状态污染
 	bus.Subscribe(events.TypeGoalCreated, func(evt events.Event) error {
+		current := cfg.Snapshot()
 		pr := scheduler.NewPipelineRunner(bus, store)
 		// R-1384/R-1343: Wait 超时单一计时权威——注入 policy.approval_timeout（与 Governance 同源）
-		pr.SetApprovalTimeout(time.Duration(cfg.Policy.ApprovalTimeout) * time.Second)
-		if cfg.MultiLLM.Enabled && len(cfg.MultiLLM.Providers) > 0 {
-			log.Printf("[Daemon] MultiLLM: enabled with %d providers", len(cfg.MultiLLM.Providers))
+		pr.SetApprovalTimeout(time.Duration(current.Policy.ApprovalTimeout) * time.Second)
+		if current.MultiLLM.Enabled && len(current.MultiLLM.Providers) > 0 {
+			log.Printf("[Daemon] MultiLLM: enabled with %d providers", len(current.MultiLLM.Providers))
 			// R-861: Provider 健康检查——启动时过滤不可用 Provider
 			healthyCount := 0
 			var providers []scheduler.ProviderClient
-			for _, p := range cfg.MultiLLM.Providers {
+			for _, p := range current.MultiLLM.Providers {
 				maxTokens := p.MaxTokens
 				if maxTokens == 0 {
 					maxTokens = 16384
@@ -168,13 +170,13 @@ func main() {
 				}
 			}
 			if healthyCount > 0 {
-				log.Printf("[Daemon] MultiLLM: %d/%d providers healthy", healthyCount, len(cfg.MultiLLM.Providers))
+				log.Printf("[Daemon] MultiLLM: %d/%d providers healthy", healthyCount, len(current.MultiLLM.Providers))
 				pr.SetMultiLLM(scheduler.NewMultiLLMVerifier(providers))
 			} else {
 				log.Printf("[Daemon] MultiLLM: all providers unhealthy, verification disabled")
 			}
 		} else {
-			log.Printf("[Daemon] MultiLLM: disabled (enabled=%v, providers=%d)", cfg.MultiLLM.Enabled, len(cfg.MultiLLM.Providers))
+			log.Printf("[Daemon] MultiLLM: disabled (enabled=%v, providers=%d)", current.MultiLLM.Enabled, len(current.MultiLLM.Providers))
 		}
 		gr := scheduler.NewGoalRunner(scheduler.Goal{ID: evt.GoalID, Title: fmt.Sprint(evt.Payload["title"])}, bus, store, pr, goalAnchor)
 		go func() {
@@ -533,7 +535,8 @@ func main() {
 		return nil
 	})
 
-	mux := buildHTTPMux(api, sse, cfg, bus, missionEng, home)
+	reloader := newConfigReloadCoordinator(api, cfg, bus, missionEng, home+"/.goalos/config/daemon.yaml")
+	mux := buildHTTPMux(api, sse, cfg, bus, missionEng, home, reloader)
 	// 点火测试发现（2026-08-17）: TCP 端口占用必须同步大声失败——先 net.Listen
 	// 绑定，再启动 Serve goroutine 与 UDS 通道。此前 ListenAndServe 在 goroutine 内
 	// 异步 EADDRINUSE→log.Fatalf，进程在 UDS 监听器创建之后才死——残留
@@ -581,21 +584,11 @@ func main() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGHUP)
 		for range sigCh {
-			configPath := home + "/.goalos/config/daemon.yaml"
-			if err := cfg.Reload(configPath); err != nil {
+			snapshot, err := reloadFromSIGHUP(reloader)
+			if err != nil {
 				log.Printf("[Daemon] SIGHUP reload failed: %v", err)
 			} else {
-				// R-1058: 热重载参数经事件总线分发（与 HTTP reload 同路径）。
-				bus.Publish(events.Event{
-					Type:   events.TypeConfigReloaded,
-					Source: "daemon",
-					Payload: map[string]interface{}{
-						"approval_timeout_seconds": float64(cfg.Policy.ApprovalTimeout),
-						"token_ttl_seconds":        float64(cfg.Policy.TokenTTL),
-						"autonomy_level":           cfg.Daemon.AutonomyLevel,
-					},
-				})
-				log.Printf("[Daemon] SIGHUP reloaded: model=%s", cfg.LLM.Model)
+				log.Printf("[Daemon] SIGHUP reloaded: model=%s", snapshot.LLM.Model)
 			}
 		}
 	}()
@@ -622,7 +615,20 @@ func main() {
 // 治理面见 buildUDSMux（UDS 通道）。
 // 抽取为独立函数：契约测试直测真实路由表（R-1372）。
 func buildHTTPMux(api *daemon.Handler, sse *daemon.SSEManager, cfg *config.Config,
-	bus *eventbus.EventBus, missionEng *missionengine.Engine, home string) *http.ServeMux {
+	bus *eventbus.EventBus, missionEng *missionengine.Engine, home string,
+	reloaders ...*configReloadCoordinator) *http.ServeMux {
+	var reloader *configReloadCoordinator
+	if len(reloaders) > 1 {
+		panic("buildHTTPMux accepts at most one reload coordinator")
+	}
+	if len(reloaders) == 1 && reloaders[0] == nil {
+		panic("buildHTTPMux received nil reload coordinator")
+	}
+	if len(reloaders) > 0 {
+		reloader = reloaders[0]
+	} else {
+		reloader = newConfigReloadCoordinator(api, cfg, bus, missionEng, home+"/.goalos/config/daemon.yaml")
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/events", sse.HandleSSE)
 	mux.HandleFunc("/api/health", api.HandleHealth)
@@ -685,76 +691,32 @@ func buildHTTPMux(api *daemon.Handler, sse *daemon.SSEManager, cfg *config.Confi
 				Enabled bool `json:"enabled"`
 			}
 			json.NewDecoder(r.Body).Decode(&body)
-			cfg.MultiLLM.Enabled = body.Enabled
+			cfg.SetMultiLLMEnabled(body.Enabled)
+			snapshot := cfg.Snapshot()
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"multi_llm":{"enabled":%v,"providers":%d}}`, cfg.MultiLLM.Enabled, len(cfg.MultiLLM.Providers))
-			log.Printf("[Daemon] MultiLLM toggled: enabled=%v", cfg.MultiLLM.Enabled)
+			fmt.Fprintf(w, `{"multi_llm":{"enabled":%v,"providers":%d}}`, snapshot.MultiLLM.Enabled, len(snapshot.MultiLLM.Providers))
+			log.Printf("[Daemon] MultiLLM toggled: enabled=%v", snapshot.MultiLLM.Enabled)
 		} else {
+			snapshot := cfg.Snapshot()
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"multi_llm":{"enabled":%v,"providers":%d}}`, cfg.MultiLLM.Enabled, len(cfg.MultiLLM.Providers))
+			fmt.Fprintf(w, `{"multi_llm":{"enabled":%v,"providers":%d}}`, snapshot.MultiLLM.Enabled, len(snapshot.MultiLLM.Providers))
 		}
 	})
 
 	mux.HandleFunc("/metrics", api.HandleMetrics) // v0.1.0 H8: Prometheus 格式指标端点
 	mux.HandleFunc("/api/system/reload", func(w http.ResponseWriter, r *http.Request) {
-		configPath := home + "/.goalos/config/daemon.yaml"
-		if err := cfg.Reload(configPath); err != nil {
-			http.Error(w, `{"error":{"code":"INTERNAL_ERROR","message":"`+err.Error()+`"}}`, http.StatusInternalServerError)
+		snapshot, generation, err := reloader.Reload()
+		if err != nil {
+			writeReloadJSON(w, http.StatusInternalServerError, map[string]interface{}{
+				"error": map[string]interface{}{"code": "INTERNAL_ERROR", "message": err.Error()},
+			})
 			return
 		}
-		api.IncrementConfigGeneration() // R-1380：代际自增（X-GoalOS-Config-Version 数据源 R-1325）
-		// R-1058: 热重载参数经事件总线分发（nginx 代际模型）——组件自行订阅，
-		// 不再由 main 逐一直调（D-1: 手工接线每加一个参数就多一处遗漏点）。
-		bus.Publish(events.Event{
-			Type:   events.TypeConfigReloaded,
-			Source: "daemon",
-			Payload: map[string]interface{}{
-				"approval_timeout_seconds": float64(cfg.Policy.ApprovalTimeout),
-				"token_ttl_seconds":        float64(cfg.Policy.TokenTTL),
-				"autonomy_level":           cfg.Daemon.AutonomyLevel,
-			},
+		w.Header().Set("X-GoalOS-Config-Version", strconv.FormatInt(generation, 10))
+		writeReloadJSON(w, http.StatusOK, map[string]interface{}{
+			"status": "reloaded", "model": snapshot.LLM.Model, "provider": snapshot.LLM.Provider,
 		})
-		// E6: 优先级——config指定env > GOALOS_LLM_API_KEY > config文件值
-		apiKey := os.Getenv(cfg.LLM.APIKeyEnv)
-		if apiKey == "" {
-			apiKey = os.Getenv("GOALOS_LLM_API_KEY")
-		}
-		if apiKey == "" {
-			apiKey = cfg.LLM.APIKey
-		}
-		// [FIXED] 增加 maxTokens 参数（从配置读取，默认 8192）
-		maxTokens := cfg.LLM.MaxTokens
-		if maxTokens == 0 {
-			maxTokens = 16384
-		}
-		// B19: 跨 Provider 热加载——与 startup 逻辑一致
-		var newAgent missionengine.Agent
-		model := cfg.LLM.Model
-		if m := os.Getenv("GOALOS_LLM_MODEL"); m != "" {
-			model = m
-		}
-		switch {
-		case cfg.LLM.Provider == "ollama" || os.Getenv("OLLAMA_MODEL") != "":
-			if m := os.Getenv("OLLAMA_MODEL"); m != "" {
-				model = m
-			}
-			baseURL := cfg.LLM.BaseURL
-			if baseURL == "" {
-				baseURL = "http://localhost:11434"
-			}
-			ollamaClient := missionengine.NewOllamaClient(model, baseURL, maxTokens)
-			newAgent = missionengine.NewGoalAgentWithBus(ollamaClient, bus)
-		default:
-			cloudClient := missionengine.NewCloudLLMClient(cfg.LLM.BaseURL, apiKey, model, maxTokens)
-			newAgent = missionengine.NewGoalAgentWithBus(cloudClient, bus)
-		}
-		if ga, ok := newAgent.(*missionengine.GoalAgent); ok {
-			ga.SetPlanTimeout(cfg.LLM.PlanTimeout)
-		}
-		missionEng.SetAgent(newAgent)
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"status":"reloaded","model":"` + cfg.LLM.Model + `","provider":"` + cfg.LLM.Provider + `"}`))
-		log.Printf("[Daemon] hot-reloaded: provider=%s model=%s, agent swapped", cfg.LLM.Provider, cfg.LLM.Model)
+		log.Printf("[Daemon] hot-reloaded: provider=%s model=%s, agents swapped", snapshot.LLM.Provider, snapshot.LLM.Model)
 	})
 	return mux
 }

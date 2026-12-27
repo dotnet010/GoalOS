@@ -22,9 +22,9 @@ type fixtureSnapHandle struct {
 	residueAccess []string // 恢复后对残留缓冲区的读取记录（跨会话泄漏探针）
 }
 
-func (h *fixtureSnapHandle) ID() string                       { return h.id }
-func (h *fixtureSnapHandle) Precheck(context.Context) error   { return nil }
-func (h *fixtureSnapHandle) Start(context.Context) error      { return nil }
+func (h *fixtureSnapHandle) ID() string                     { return h.id }
+func (h *fixtureSnapHandle) Precheck(context.Context) error { return nil }
+func (h *fixtureSnapHandle) Start(context.Context) error    { return nil }
 func (h *fixtureSnapHandle) Execute(context.Context, goalosruntime.ExecuteRequest) (goalosruntime.ExecuteResult, error) {
 	return goalosruntime.ExecuteResult{Status: "success"}, nil
 }
@@ -58,8 +58,13 @@ func TestRuntime_WarmPool_ZeroingCalled(t *testing.T) {
 	if !trace.ZeroizeCalled {
 		t.Fatal("TC-RT-040a：RestoreFrom 前内存清零未被调用（机制缝缺失）")
 	}
-	if trace.RestoreCost < 0 || trace.TotalCost <= 0 {
-		t.Fatal("分段计时失真（出数数据源可信性）")
+	// Windows 高分辨率计时器允许合法的 0 耗时；失真判据是负值或总分段错序，
+	// 不是 TotalCost==0。不得为了制造非零耗时而在生产路径插入 sleep。
+	if trace.ZeroizeCost < 0 || trace.ReverifyCost < 0 || trace.RestoreCost < 0 || trace.TotalCost < 0 {
+		t.Fatal("分段计时出现负值（出数数据源可信性）")
+	}
+	if trace.TotalCost < trace.ZeroizeCost || trace.TotalCost < trace.ReverifyCost || trace.TotalCost < trace.RestoreCost {
+		t.Fatal("全路径耗时小于分段耗时（出数数据源可信性）")
 	}
 }
 

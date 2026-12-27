@@ -29,9 +29,10 @@ test:
 	go test -count=1 -timeout 120s ./...
 
 race:
-	go test -count=1 -timeout 120s -race ./...
+	# Windows AppContainer/NamedPipe/ACL 原型共享原生全局资源；串行包执行只隔离测试资源，不减少任何测试面。
+	go test -p 1 -count=1 -timeout 120s -race ./...
 	@echo "=== prototype 族（构建 tag 隔离——不进发布二进制；W7 T2 出数闸=R-1478-3） ==="
-	go test -count=1 -timeout 60s -tags prototype ./prototype/
+	go test -p 1 -count=1 -timeout 60s -tags prototype ./prototype/
 
 lint:
 	go vet ./...
@@ -117,8 +118,10 @@ ci: lint build
 	@bash scripts/check-contract-test-assertion.sh . || exit 1
 	@bash scripts/check-plugin-protocol.sh . || exit 1
 	@bash scripts/check-dead-code.sh . || exit 1
+	@bash scripts/check-resolution-selftest.sh || exit 1
 	@bash scripts/check-resolution-propagation.sh || exit 1
 	@bash scripts/check-doc-version.sh || exit 1
+	@bash scripts/check-deprecated-selftest.sh || exit 1
 	@bash scripts/check-deprecated.sh || exit 1
 	@bash scripts/check-doc-completeness.sh || exit 1
 	@bash scripts/check-error-codes.sh || exit 1

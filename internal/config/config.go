@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -24,6 +25,9 @@ const CanonicalVersion = "0.3.5"
 
 // Config 是 GoalOS 完整配置。
 type Config struct {
+	mu       sync.RWMutex
+	reloadMu sync.Mutex
+
 	Daemon   DaemonConfig   `yaml:"daemon"`
 	LLM      LLMConfig      `yaml:"llm"`
 	MultiLLM MultiLLMConfig `yaml:"multi_llm"`
@@ -306,25 +310,91 @@ func loadYAML(path string, cfg *Config) error {
 	return nil
 }
 
-// Reload 热加载配置——不重启 daemon（v0.1.0 UX1）。
+// cloneUnlocked 深拷贝配置数据，互斥锁保持零值且不与原对象共享切片/指针。
+// 调用方必须已经持有 cfg.mu 的读锁或写锁。
+func (cfg *Config) cloneUnlocked() *Config {
+	clone := &Config{
+		Daemon:   cfg.Daemon,
+		LLM:      cfg.LLM,
+		MultiLLM: cfg.MultiLLM,
+		Policy:   cfg.Policy,
+		Guard:    cfg.Guard,
+		Secrets:  cfg.Secrets,
+		Persona:  cfg.Persona,
+	}
+	clone.Daemon.TrustedWorkloads = append([]TrustedWorkloadEntry(nil), cfg.Daemon.TrustedWorkloads...)
+	if cfg.LLM.Tools != nil {
+		tools := *cfg.LLM.Tools
+		clone.LLM.Tools = &tools
+	}
+	clone.MultiLLM.Providers = make([]MultiLLMProvider, len(cfg.MultiLLM.Providers))
+	for i, provider := range cfg.MultiLLM.Providers {
+		clone.MultiLLM.Providers[i] = provider
+		clone.MultiLLM.Providers[i].AllowedFor = append([]string(nil), provider.AllowedFor...)
+		if provider.Tools != nil {
+			tools := *provider.Tools
+			clone.MultiLLM.Providers[i].Tools = &tools
+		}
+	}
+	return clone
+}
+
+// Snapshot 返回与后续 Reload 提交无关的配置深拷贝。
+func (cfg *Config) Snapshot() *Config {
+	cfg.mu.RLock()
+	defer cfg.mu.RUnlock()
+	return cfg.cloneUnlocked()
+}
+
+// SetMultiLLMEnabled 串行化运行时开关写入，避免与 Reload 提交竞争。
+func (cfg *Config) SetMultiLLMEnabled(enabled bool) {
+	cfg.mu.Lock()
+	defer cfg.mu.Unlock()
+	cfg.MultiLLM.Enabled = enabled
+}
+
+// commitUnlocked 提交已校验候选；不得复制候选互斥锁。
+func (cfg *Config) commitUnlocked(candidate *Config) {
+	cfg.Daemon = candidate.Daemon
+	cfg.LLM = candidate.LLM
+	cfg.MultiLLM = candidate.MultiLLM
+	cfg.Policy = candidate.Policy
+	cfg.Guard = candidate.Guard
+	cfg.Secrets = candidate.Secrets
+	cfg.Persona = candidate.Persona
+}
+
+// Reload 热加载配置——候选先解析/校验，成功后才提交；失败不得污染 live config。
 func (cfg *Config) Reload(path string) error {
 	if path == "" {
 		return fmt.Errorf("config: no path for reload")
 	}
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return fmt.Errorf("config: %s not found", path)
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("config: stat reload %s: %w", path, err)
 	}
+
+	cfg.reloadMu.Lock()
+	defer cfg.reloadMu.Unlock()
+	cfg.mu.RLock()
 	oldPort := cfg.Daemon.Port
-	if err := loadYAML(path, cfg); err != nil {
+	candidate := cfg.cloneUnlocked()
+	cfg.mu.RUnlock()
+
+	if err := loadYAML(path, candidate); err != nil {
 		return fmt.Errorf("config: reload failed: %w", err)
 	}
-	cfg.Daemon.Port = oldPort
-	applyEnv(cfg)
-	// R-1060: 热重载路径强制校验（D-7——Reload 曾跳过 Validate，
-	// 非法配置可静默换入运行中 daemon；STS 语义：每次签发路径都校验）。
-	if err := cfg.Validate(); err != nil {
+	applyEnv(candidate)
+	// 监听端口由当前 socket 生命周期持有；环境变量也不得在 Reload 时换绑。
+	candidate.Daemon.Port = oldPort
+	// R-1060: 热重载路径强制校验（D-7）。非法候选在提交前拒绝。
+	if err := candidate.Validate(); err != nil {
 		return fmt.Errorf("config: reload 校验失败: %w", err)
 	}
+
+	cfg.mu.Lock()
+	candidate.Daemon.Port = cfg.Daemon.Port
+	cfg.commitUnlocked(candidate)
+	cfg.mu.Unlock()
 	return nil
 }
 
@@ -333,6 +403,8 @@ func (cfg *Config) Reload(path string) error {
 // 修复 D-8（Validate 曾是死代码）+ D-7（Reload 不过校验）。
 // 校验语义对照 AWS STS MaxSessionDuration：非法值在"签发时刻"（加载路径）失败，而非运行时。
 func (cfg *Config) Validate() error {
+	cfg.mu.RLock()
+	defer cfg.mu.RUnlock()
 	if cfg.Daemon.Port < 1 || cfg.Daemon.Port > 65535 {
 		return fmt.Errorf("daemon.port 必须在 1-65535，当前: %d", cfg.Daemon.Port)
 	}

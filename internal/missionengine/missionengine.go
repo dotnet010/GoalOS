@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"sort"
+	"sync"
 
 	"github.com/goalos/goalos/internal/eventbus"
 	"github.com/goalos/goalos/internal/trace"
@@ -87,9 +88,9 @@ type ExecutionRecord struct {
 // flow_name 在本集零命中=确认流程唯一路径（FlowGenerationRequested→用户确认），
 // 禁止静默回退 generic-v1。新模板注册=追加本集+07 事件注册表登记。
 var knownFlowTemplates = map[string]bool{
-	"generic-v1":        true,
-	"code-project-v1":   true,
-	"data-analysis-v1":  true,
+	"generic-v1":       true,
+	"code-project-v1":  true,
+	"data-analysis-v1": true,
 }
 
 // CompletionCriteria defines "what does done look like" for a Goal.
@@ -141,16 +142,43 @@ type GraphEdge struct {
 // Engine is the Mission Engine.
 type Engine struct {
 	bus           *eventbus.EventBus
+	agentMu       sync.RWMutex
 	agent         Agent
 	fallbackAgent Agent // v0.2.2 W8 B13: Plan 失败时的回退 Provider
 	seq           int
-	flowComposer  interface{} // A18: FlowComposer 验证（*scheduler.FlowComposer）
-	autoConfirm   bool        // v0.2.2 W6 B10: autonomous 模式自动确认
+	flowComposer  interface{}    // A18: FlowComposer 验证（*scheduler.FlowComposer）
+	autoConfirm   bool           // v0.2.2 W6 B10: autonomous 模式自动确认
 	contractChain *ContractChain // 任务 5.8：CompletionContract 版本链（R-1597/R-1613）
 }
 
 // SetFallbackAgent 设置 Plan 阶段的回退 Provider（B13）。
-func (e *Engine) SetFallbackAgent(a Agent) { e.fallbackAgent = a }
+func (e *Engine) SetFallbackAgent(a Agent) {
+	e.agentMu.Lock()
+	defer e.agentMu.Unlock()
+	e.fallbackAgent = a
+}
+
+// SetAgents 原子替换主 Agent 与回退 Agent，避免两代配置混用。
+func (e *Engine) SetAgents(primary, fallback Agent) {
+	e.agentMu.Lock()
+	e.agent = primary
+	e.fallbackAgent = fallback
+	e.agentMu.Unlock()
+	if primary != nil {
+		log.Printf("[MissionEngine] agents hot-swapped to %T (fallback=%T)", primary, fallback)
+	}
+}
+
+func (e *Engine) agentSnapshot() (Agent, Agent) {
+	e.agentMu.RLock()
+	defer e.agentMu.RUnlock()
+	return e.agent, e.fallbackAgent
+}
+
+// AgentSnapshot 返回当前主/备 Agent 的同一代快照，供重载协调器记录启动回退。
+func (e *Engine) AgentSnapshot() (Agent, Agent) {
+	return e.agentSnapshot()
+}
 
 // New creates a Mission Engine.
 func New(bus *eventbus.EventBus, agent Agent) *Engine {
@@ -223,9 +251,9 @@ func (e *Engine) handleRequirementAdded(evt events.Event) error {
 		return fmt.Errorf("missionengine: CompletionContractRecorded 载荷非法: %w", err)
 	}
 	e.bus.Publish(events.Event{
-		Type:    events.TypeCompletionContractRecorded,
-		GoalID:  goalID,
-		Source:  "missionengine",
+		Type:   events.TypeCompletionContractRecorded,
+		GoalID: goalID,
+		Source: "missionengine",
 		Payload: map[string]interface{}{
 			"contract_id":    payload.ContractID,
 			"version":        payload.Version,
@@ -236,9 +264,9 @@ func (e *Engine) handleRequirementAdded(evt events.Event) error {
 	})
 	// (3)重规划触发（既有 PlanRequested 链路——reason 透传 R-1400）
 	e.bus.Publish(events.Event{
-		Type:    events.TypePlanRequested,
-		GoalID:  goalID,
-		Source:  "missionengine",
+		Type:   events.TypePlanRequested,
+		GoalID: goalID,
+		Source: "missionengine",
 		Payload: map[string]interface{}{
 			"goal_text": requirement,
 			"reason":    "requirement_added",
@@ -252,6 +280,7 @@ func (e *Engine) handleRequirementAdded(evt events.Event) error {
 // [FIXED] 原代码：Analyze 失败时仍调用 Plan 并发布图（假成功）
 // [FIXED] 现在：任何阶段失败都终止流程并发布 GoalFailed
 func (e *Engine) handlePlanRequested(evt events.Event) error {
+	agent, fallbackAgent := e.agentSnapshot()
 	t := trace.Start(evt.GoalID)
 	t.StageStart("PlanRequested.received")
 	log.Printf("[MissionEngine] handlePlanRequested RECEIVED: goal=%s text=%.50s", evt.GoalID, fmt.Sprint(evt.Payload["goal_text"]))
@@ -274,7 +303,7 @@ func (e *Engine) handlePlanRequested(evt events.Event) error {
 	// R-835: 推送进度——LLM Align 开始
 	e.pushProgress(evt.GoalID, "Align", "LLM 正在分析目标...")
 	t.StageStart("Agent.Align")
-	criteria, err := e.agent.Align(goalText, ctx)
+	criteria, err := agent.Align(goalText, ctx)
 	if err != nil {
 		t.StageFail("Agent.Align", err)
 		t.Summary()
@@ -296,7 +325,7 @@ func (e *Engine) handlePlanRequested(evt events.Event) error {
 	// [FIXED] 现在：Analyze 失败即终止流程，发布 GoalFailed
 	e.pushProgress(evt.GoalID, "Analyze", "LLM 正在评估任务复杂度...")
 	t.StageStart("Agent.Analyze")
-	analysis, err := e.agent.Analyze(criteria, ctx)
+	analysis, err := agent.Analyze(criteria, ctx)
 	if err != nil {
 		t.StageFail("Agent.Analyze", err)
 		t.Summary()
@@ -340,11 +369,11 @@ func (e *Engine) handlePlanRequested(evt events.Event) error {
 
 	e.pushProgress(evt.GoalID, "Plan", "LLM 正在生成执行计划...")
 	t.StageStart("Agent.Plan")
-	graph, err := e.agent.Plan(criteria, analysis, flowName, ctx)
+	graph, err := agent.Plan(criteria, analysis, flowName, ctx)
 	// B13: Plan 失败→尝试回退 Provider
-	if err != nil && e.fallbackAgent != nil {
+	if err != nil && fallbackAgent != nil {
 		log.Printf("[MissionEngine] Plan failed with primary agent: %v — trying fallback", err)
-		graph, err = e.fallbackAgent.Plan(criteria, analysis, flowName, ctx)
+		graph, err = fallbackAgent.Plan(criteria, analysis, flowName, ctx)
 	}
 	if err != nil {
 		t.StageFail("Agent.Plan", err)
@@ -721,8 +750,12 @@ func InferAction(goal string) (string, string, error) {
 }
 
 // SetAgent 热替换 Agent（v0.1.0 UX1 热加载）。
-// 线程安全。可在运行时切换 LLM Provider/Model 而不重启 daemon。
+// agentMu 写锁保护并发 planning；单次规划使用 agentSnapshot 的同一代 Agent。
 func (e *Engine) SetAgent(agent Agent) {
+	e.agentMu.Lock()
 	e.agent = agent
-	log.Printf("[MissionEngine] agent hot-swapped to %T", agent)
+	e.agentMu.Unlock()
+	if agent != nil {
+		log.Printf("[MissionEngine] agent hot-swapped to %T", agent)
+	}
 }
