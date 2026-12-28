@@ -213,24 +213,27 @@ run_expect 2 "$root" "stale unscanned exemption"
 # 真实读取失败：deny 后先验证确实不可读，再运行并恢复 ACL/权限。
 run_denied_case() {
     local root="$1" target="$2" expected="$3" label="$4"
-    local use_icacls=false rc=0
-    if command -v icacls >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
-        use_icacls=true
-        MSYS_NO_PATHCONV=1 icacls "$(LC_ALL=C.UTF-8 cygpath -w "$target")" /deny 'Everyone:R' >/dev/null || fail "unable to deny read: $label"
+    local use_acl_protection=false rc=0
+    if command -v cygpath >/dev/null 2>&1 && command -v powershell >/dev/null 2>&1; then
+        use_acl_protection=true
+        local win_target
+        win_target=$(LC_ALL=C.UTF-8 cygpath -w "$target")
+        # 保留文件存在但移除继承允许项；管理员环境也必须先证明确实不可读。
+        powershell -NoProfile -Command "\$acl=Get-Acl '$win_target'; \$acl.SetAccessRuleProtection(\$true,\$false); Set-Acl -Path '$win_target' -AclObject \$acl" >/dev/null || fail "unable to protect unreadable fixture ACL: $label"
     else
         chmod 000 "$target"
     fi
     if head -c 1 "$target" >/dev/null 2>&1; then
-        if [ "$use_icacls" = true ]; then
-            MSYS_NO_PATHCONV=1 icacls "$(LC_ALL=C.UTF-8 cygpath -w "$target")" /reset >/dev/null
+        if [ "$use_acl_protection" = true ]; then
+            MSYS_NO_PATHCONV=1 icacls "$win_target" /reset >/dev/null
         else
             chmod 600 "$target"
         fi
         fail "unreadable precondition not met: $label"
     fi
     (cd "$root/GoalOS" && bash scripts/check-deprecated.sh) > "$root/denied.log" 2>&1 || rc=$?
-    if [ "$use_icacls" = true ]; then
-        MSYS_NO_PATHCONV=1 icacls "$(LC_ALL=C.UTF-8 cygpath -w "$target")" /reset >/dev/null || fail "unable to reset ACL: $label"
+    if [ "$use_acl_protection" = true ]; then
+        MSYS_NO_PATHCONV=1 icacls "$win_target" /reset >/dev/null || fail "unable to reset fixture ACL: $label"
     else
         chmod 600 "$target"
     fi

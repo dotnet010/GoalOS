@@ -63,10 +63,13 @@ run_expect() {
 
 deny_file() {
     local target="$1"
-    use_icacls=false
-    if command -v icacls >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
-        use_icacls=true
-        MSYS_NO_PATHCONV=1 icacls "$(LC_ALL=C.UTF-8 cygpath -w "$target")" /deny 'Everyone:R' >/dev/null || fail "unable to deny fixture read: $target"
+    use_acl_protection=false
+    if command -v cygpath >/dev/null 2>&1 && command -v powershell >/dev/null 2>&1; then
+        use_acl_protection=true
+        local win_target
+        win_target=$(LC_ALL=C.UTF-8 cygpath -w "$target")
+        # 保留文件存在但移除继承允许项；管理员环境也必须先证明确实不可读。
+        powershell -NoProfile -Command "\$acl=Get-Acl '$win_target'; \$acl.SetAccessRuleProtection(\$true,\$false); Set-Acl -Path '$win_target' -AclObject \$acl" >/dev/null || fail "unable to protect unreadable fixture ACL: $target"
     else
         chmod 000 "$target"
     fi
@@ -74,8 +77,10 @@ deny_file() {
 
 restore_file() {
     local target="$1"
-    if [ "$use_icacls" = true ]; then
-        MSYS_NO_PATHCONV=1 icacls "$(LC_ALL=C.UTF-8 cygpath -w "$target")" /reset >/dev/null || fail "unable to reset fixture ACL: $target"
+    if [ "$use_acl_protection" = true ]; then
+        local win_target
+        win_target=$(LC_ALL=C.UTF-8 cygpath -w "$target")
+        MSYS_NO_PATHCONV=1 icacls "$win_target" /reset >/dev/null || fail "unable to reset fixture ACL: $target"
     else
         chmod 600 "$target"
     fi
