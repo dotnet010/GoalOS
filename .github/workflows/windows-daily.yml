@@ -95,3 +95,31 @@ jobs:
           a2_line=$(grep -n -m1 'A2 python 授予后=跑通' "$log_file" | cut -d: -f1) || exit 1
           [ -n "$a1_line" ] && [ -n "$a2_line" ] || { echo 'missing A1/A2 runtime evidence'; exit 1; }
           [ "$a1_line" -lt "$a2_line" ] || { echo 'A1/A2 order invalid'; exit 1; }
+
+      # H5：完整 prototype 在 GitHub 托管的临时 Windows runner 执行。
+      # GOALOS_S266_SPIKE=1 只允许该 runner 的临时管理员窗口创建/删除测试账户，
+      # 不要求任何开发机或用户机器修改账户、ACL 或系统设置。逐轮检查真实耗时和零 SKIP。
+      - name: Prototype full lane（托管 runner 隔离验收——5 次且每次 ≤30s）
+        env:
+          CI: "true"
+          GOALOS_S266_SPIKE: "1"
+        shell: bash
+        run: |
+          for i in 1 2 3 4 5; do
+            log_file="prototype-full-$i.log"
+            status=0
+            go test -p 1 -count=1 -v -timeout 60s -tags prototype ./prototype/ >"$log_file" 2>&1 || status=$?
+            cat "$log_file"
+            if [ "$status" -ne 0 ]; then
+              exit "$status"
+            fi
+            if grep -q -- '--- SKIP:' "$log_file"; then
+              echo "prototype run $i contains a skipped test"
+              exit 1
+            fi
+            grep -q -- '--- PASS: TestAppContainer_DependencyLoad' "$log_file" || { echo "missing DependencyLoad PASS in run $i"; exit 1; }
+            grep -q -- '--- PASS: TestWinLogonZeroPrivilege' "$log_file" || { echo "missing WinLogon PASS in run $i"; exit 1; }
+            seconds=$(sed -n 's/^ok[[:space:]]*github.com\/goalos\/goalos\/prototype[[:space:]]*\([0-9][0-9.]*\)s$/\1/p' "$log_file")
+            [ -n "$seconds" ] || { echo "missing package duration in run $i"; exit 1; }
+            awk -v value="$seconds" 'BEGIN { exit !(value+0 <= 30.0) }' || { echo "prototype run $i exceeds 30s: $seconds"; exit 1; }
+          done
