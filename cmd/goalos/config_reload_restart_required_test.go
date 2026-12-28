@@ -49,8 +49,12 @@ func TestConfigReload_RestartRequiredFieldsAreRejected(t *testing.T) {
 			if err == nil {
 				t.Fatalf("reload silently succeeded with restart-required field %s", tc.field)
 			}
-			if !strings.Contains(err.Error(), "需重启") || !strings.Contains(err.Error(), tc.field) {
-				t.Errorf("error %q does not identify restart-required field %s", err, tc.field)
+			wantText := "需重启"
+			if tc.field == "persona" || tc.field == "llm.force_public_zone" || tc.field == "guard.scan_budget_bytes_per_session" {
+				wantText = "当前不支持热重载"
+			}
+			if !strings.Contains(err.Error(), wantText) || !strings.Contains(err.Error(), tc.field) {
+				t.Errorf("error %q does not identify %s field %s", err, wantText, tc.field)
 			}
 			assertReloadConfigEqualsRestart(t, live, before)
 		})

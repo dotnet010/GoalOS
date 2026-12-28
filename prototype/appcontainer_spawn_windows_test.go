@@ -109,6 +109,17 @@ func freeTCPAddr(t *testing.T) string {
 	return listener.Addr().String()
 }
 
+func freeTCPAddrExcept(t *testing.T, forbidden string) string {
+	t.Helper()
+	for attempts := 0; attempts < 10; attempts++ {
+		if candidate := freeTCPAddr(t); candidate != forbidden {
+			return candidate
+		}
+	}
+	t.Fatalf("could not allocate a TCP address distinct from %s", forbidden)
+	return ""
+}
+
 // waitForFileContains 用真实就绪信号替代固定 sleep；超时上限与原等待相同，失败输出不吞掉。
 func waitForFileContains(t *testing.T, path, want string, timeout time.Duration) {
 	t.Helper()

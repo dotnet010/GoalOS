@@ -12,6 +12,7 @@
 package prototype
 
 import (
+	"bytes"
 	"encoding/json"
 	"net"
 	"os"
@@ -118,12 +119,13 @@ missing=[name for name in files if not os.path.isfile(os.path.join(home,name.rep
 unsupported=""
 if platform.python_implementation() != "CPython":
     unsupported="only CPython is supported, got "+platform.python_implementation()
-elif home != sys.base_prefix:
+elif os.path.normcase(os.path.realpath(home)) != os.path.normcase(os.path.realpath(sys.base_prefix)):
     unsupported="virtual/custom Python home layouts are not supported: "+home
-print(json.dumps({"version":list(sys.version_info[:2]),"files":files,"missing":missing,"unsupported":unsupported},ensure_ascii=False))`
+print(json.dumps({"version":list(sys.version_info[:2]),"home":home,"files":files,"missing":missing,"unsupported":unsupported}))`
 
 type pythonRuntimeProbe struct {
 	Version     []int    `json:"version"`
+	Home        string   `json:"home"`
 	Files       []string `json:"files"`
 	Missing     []string `json:"missing"`
 	Unsupported string   `json:"unsupported"`
@@ -131,8 +133,11 @@ type pythonRuntimeProbe struct {
 
 func unsupportedPythonRuntime(t *testing.T, reason string) {
 	t.Helper()
-	if os.Getenv("CI") == "true" {
-		t.Fatalf("unsupported Python runtime: %s", reason)
+	for _, key := range []string{"CI", "GITHUB_ACTIONS"} {
+		value := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+		if value != "" && value != "0" && value != "false" {
+			t.Fatalf("unsupported Python runtime: %s", reason)
+		}
 	}
 	t.Skipf("unsupported Python runtime: %s", reason)
 }
@@ -141,13 +146,16 @@ func unsupportedPythonRuntime(t *testing.T, reason string) {
 // 不支持的布局本地显式 SKIP（不计 PASS）；CI 直接失败，防止无真实探针却显示成功。
 func stagePythonRuntime(t *testing.T, installedExe string) (stagedExe, stagedRoot string, fileCount int) {
 	t.Helper()
-	output, err := exec.Command(installedExe, "-c", pythonRuntimeProbeScript).CombinedOutput()
+	cmd := exec.Command(installedExe, "-B", "-c", pythonRuntimeProbeScript)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if err != nil {
-		unsupportedPythonRuntime(t, "interpreter probe failed: "+err.Error()+": "+strings.TrimSpace(string(output)))
+		t.Fatalf("Python interpreter probe failed: %v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	var probe pythonRuntimeProbe
 	if err := json.Unmarshal(output, &probe); err != nil {
-		unsupportedPythonRuntime(t, "invalid interpreter probe JSON: "+err.Error())
+		t.Fatalf("invalid interpreter probe JSON: %v; stderr=%q", err, strings.TrimSpace(stderr.String()))
 	}
 	if probe.Unsupported != "" {
 		unsupportedPythonRuntime(t, probe.Unsupported)
@@ -156,14 +164,17 @@ func stagePythonRuntime(t *testing.T, installedExe string) (stagedExe, stagedRoo
 		unsupportedPythonRuntime(t, "required files missing: "+strings.Join(probe.Missing, ", "))
 	}
 	if len(probe.Files) == 0 {
-		unsupportedPythonRuntime(t, "interpreter returned an empty runtime file list")
+		t.Fatal("interpreter returned an empty runtime file list")
+	}
+	if !filepath.IsAbs(probe.Home) {
+		t.Fatalf("interpreter returned non-absolute home %q", probe.Home)
 	}
 	stagedRoot = filepath.Join(t.TempDir(), "python-runtime")
 	for _, name := range probe.Files {
 		if filepath.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, `..\`) {
 			t.Fatalf("unsafe interpreter-provided runtime path %q", name)
 		}
-		source := filepath.Join(filepath.Dir(installedExe), filepath.FromSlash(name))
+		source := filepath.Join(probe.Home, filepath.FromSlash(name))
 		target := filepath.Join(stagedRoot, filepath.FromSlash(name))
 		data, err := os.ReadFile(source)
 		if err != nil {
@@ -177,7 +188,7 @@ func stagePythonRuntime(t *testing.T, installedExe string) (stagedExe, stagedRoo
 		}
 	}
 	t.Logf("Python probe version=%v files=%d", probe.Version, len(probe.Files))
-	return filepath.Join(stagedRoot, "python.exe"), stagedRoot, len(probe.Files)
+	return filepath.Join(stagedRoot, probe.Files[0]), stagedRoot, len(probe.Files)
 }
 
 // TestAppContainer_DependencyLoad 疑虑(1)裁决——真实解释器依赖加载面。

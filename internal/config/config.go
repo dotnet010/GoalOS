@@ -405,14 +405,20 @@ func restartRequiredFields(current, candidate *Config) []string {
 	if !equalTrustedWorkloads(current.Daemon.TrustedWorkloads, candidate.Daemon.TrustedWorkloads) {
 		fields = append(fields, "daemon.trusted_workloads")
 	}
+	if current.Secrets.KeyPath != candidate.Secrets.KeyPath {
+		fields = append(fields, "secrets.key_path")
+	}
+	return fields
+}
+
+// unsupportedReloadFields 是当前没有热生效消费者的字段；不得误称重启即可生效。
+func unsupportedReloadFields(current, candidate *Config) []string {
+	fields := make([]string, 0, 3)
 	if current.LLM.ForcePublicZone != candidate.LLM.ForcePublicZone {
 		fields = append(fields, "llm.force_public_zone")
 	}
 	if current.Guard.ScanBudgetBytesPerSession != candidate.Guard.ScanBudgetBytesPerSession {
 		fields = append(fields, "guard.scan_budget_bytes_per_session")
-	}
-	if current.Secrets.KeyPath != candidate.Secrets.KeyPath {
-		fields = append(fields, "secrets.key_path")
 	}
 	if current.Persona != candidate.Persona {
 		fields = append(fields, "persona")
@@ -447,8 +453,16 @@ func (cfg *Config) Reload(path string) error {
 	cfg.mu.Lock()
 	defer cfg.mu.Unlock()
 	restartFields := restartRequiredFields(cfg, candidate)
-	if len(restartFields) > 0 {
-		return fmt.Errorf("config: reload 需重启才生效字段: %s", strings.Join(restartFields, ", "))
+	unsupportedFields := unsupportedReloadFields(cfg, candidate)
+	if len(restartFields) > 0 || len(unsupportedFields) > 0 {
+		parts := make([]string, 0, 2)
+		if len(restartFields) > 0 {
+			parts = append(parts, "需重启才生效字段: "+strings.Join(restartFields, ", "))
+		}
+		if len(unsupportedFields) > 0 {
+			parts = append(parts, "当前不支持热重载字段: "+strings.Join(unsupportedFields, ", "))
+		}
+		return fmt.Errorf("config: reload 拒绝: %s", strings.Join(parts, "；"))
 	}
 	cfg.commitUnlocked(candidate)
 	return nil

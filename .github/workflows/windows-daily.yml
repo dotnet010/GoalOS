@@ -77,4 +77,21 @@ jobs:
       - name: Prototype dependency load（真实 Python——禁止 SKIP 冒充通过）
         env:
           CI: "true"
-        run: go test -p 1 -count=1 -v -timeout 60s -tags prototype -run '^TestAppContainer_DependencyLoad$' ./prototype/
+        shell: bash
+        run: |
+          log_file=prototype-dependency-load.log
+          status=0
+          go test -p 1 -count=1 -v -timeout 60s -tags prototype -run '^TestAppContainer_DependencyLoad$' ./prototype/ >"$log_file" 2>&1 || status=$?
+          cat "$log_file"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          grep -q -- '--- PASS: TestAppContainer_DependencyLoad' "$log_file" || { echo 'missing DependencyLoad PASS marker'; exit 1; }
+          if grep -q -- '--- SKIP: TestAppContainer_DependencyLoad' "$log_file"; then
+            echo 'DependencyLoad must not be skipped on CI'
+            exit 1
+          fi
+          a1_line=$(grep -n -m1 'A1 python 未授予=失败' "$log_file" | cut -d: -f1) || exit 1
+          a2_line=$(grep -n -m1 'A2 python 授予后=跑通' "$log_file" | cut -d: -f1) || exit 1
+          [ -n "$a1_line" ] && [ -n "$a2_line" ] || { echo 'missing A1/A2 runtime evidence'; exit 1; }
+          [ "$a1_line" -lt "$a2_line" ] || { echo 'A1/A2 order invalid'; exit 1; }

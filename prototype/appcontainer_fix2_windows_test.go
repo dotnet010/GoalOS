@@ -269,9 +269,9 @@ func TestAppContainer_DuplexPipeForwarder(t *testing.T) {
 	fwd := buildBinary(t, base, "forwarder2", fwd2Source)
 	client := buildBinary(t, base, "fwdclient2", fwdClient2Source)
 
-	// 宿主 echo（两连接并发）——系统分配端口，避免超时遗留监听器与固定端口碰撞。
-	forwarderAddr := freeTCPAddr(t)
-	echoLn, err := net.Listen("tcp", freeTCPAddr(t))
+	// 宿主 echo（两连接并发）——端口 0 直接持有监听；转发器另取不同空闲端口。
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	forwarderAddr := freeTCPAddrExcept(t, echoLn.Addr().String())
 	if err != nil {
 		t.Fatalf("echo 监听: %v", err)
 	}
@@ -286,8 +286,8 @@ func TestAppContainer_DuplexPipeForwarder(t *testing.T) {
 		}
 	}()
 
-	// 两对管道（连接 0/1 各一对）
-	const pipeBase = "GoalOS-Fwd2-2026"
+	// 两对管道（连接 0/1 各一对）——命名空间每次运行唯一，避免遗留进程跨 run 接线。
+	pipeBase := fmt.Sprintf("GoalOS-Fwd2-%d", time.Now().UnixNano())
 	hostPipePair(t, pipeBase, 0, echoLn.Addr().String())
 	hostPipePair(t, pipeBase, 1, echoLn.Addr().String())
 
