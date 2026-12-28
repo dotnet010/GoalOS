@@ -189,23 +189,25 @@ func TestReloadCoordinator_ZeroValueDoesNotHang(t *testing.T) {
 	}
 }
 
-func TestBuildReloadAgents_DefaultDoesNotInstallStub(t *testing.T) {
+func TestBuildReloadAgents_ConfiguredCloudEndpointDoesNotInstallStub(t *testing.T) {
 	clearReloadTestEnvironment(t)
 	bus := eventbus.New()
 	defer bus.Shutdown()
-	primary, fallback := buildReloadAgents(config.Default(), bus)
+	cfg := config.Default()
+	cfg.LLM.BaseURL = "https://example.com/v1"
+	primary, fallback := buildReloadAgents(cfg, bus)
 	if _, ok := primary.(*missionengine.StubAgent); ok {
-		t.Errorf("default primary agent = %T, must not silently become StubAgent", primary)
+		t.Errorf("configured cloud primary = %T, must not silently become StubAgent", primary)
 	}
 	if _, ok := primary.(*missionengine.GoalAgent); !ok {
-		t.Errorf("default primary agent = %T, want *missionengine.GoalAgent", primary)
+		t.Errorf("configured cloud primary = %T, want *missionengine.GoalAgent", primary)
 	}
 	if fallback != nil {
 		t.Errorf("default fallback agent = %T, want nil", fallback)
 	}
 }
 
-func TestReloadCoordinator_MultiLLMDisableClearsPreviousReloadFallback(t *testing.T) {
+func TestReloadCoordinator_MultiLLMDisableUsesFreshRestartFallback(t *testing.T) {
 	clearReloadTestEnvironment(t)
 	home := t.TempDir()
 	path := writeReloadTestConfig(t, home, 301)
@@ -224,8 +226,8 @@ func TestReloadCoordinator_MultiLLMDisableClearsPreviousReloadFallback(t *testin
 	if _, _, err := reloader.Reload(); err != nil {
 		t.Fatalf("enable MultiLLM reload failed: %v", err)
 	}
-	_, fallback := missionEng.AgentSnapshot()
-	if fallback == nil {
+	_, previousFallback := missionEng.AgentSnapshot()
+	if previousFallback == nil {
 		t.Fatal("enabled MultiLLM reload did not install fallback")
 	}
 	disabledBody := []byte("multi_llm:\n  enabled: false\n  providers:\n    - name: p0\n      model: m0\n      tools: true\n    - name: p1\n      model: m1\n      tools: true\npolicy:\n  approval_timeout: 302\n")
@@ -235,13 +237,58 @@ func TestReloadCoordinator_MultiLLMDisableClearsPreviousReloadFallback(t *testin
 	if _, _, err := reloader.Reload(); err != nil {
 		t.Fatalf("disable MultiLLM reload failed: %v", err)
 	}
-	_, fallback = missionEng.AgentSnapshot()
-	if fallback != nil {
-		t.Errorf("disabled MultiLLM left previous reload fallback %T installed", fallback)
+	_, fallback := missionEng.AgentSnapshot()
+	if fallback == nil || fallback == previousFallback {
+		t.Errorf("disabled MultiLLM did not replace the previous reload fallback with a fresh-start fallback: %T", fallback)
+	}
+	if _, ok := fallback.(*missionengine.GoalAgent); !ok {
+		t.Errorf("disabled two-provider fresh-start fallback = %T, want *missionengine.GoalAgent", fallback)
 	}
 }
 
-func TestBuildReloadAgents_MultiLLMFallbackOnlyWhenEnabled(t *testing.T) {
+func TestReloadCoordinator_MultiLLMSingleProviderClearsFallback(t *testing.T) {
+	clearReloadTestEnvironment(t)
+	home := t.TempDir()
+	path := writeReloadTestConfig(t, home, 301)
+	cfg := config.Default()
+	api := daemon.NewHandler()
+	bus := eventbus.New()
+	defer bus.Shutdown()
+	startupFallback := missionengine.NewStubAgent()
+	missionEng := missionengine.New(bus, missionengine.NewStubAgent())
+	missionEng.SetAgents(missionengine.NewStubAgent(), startupFallback)
+	reloader := newConfigReloadCoordinator(api, cfg, bus, missionEng, path)
+
+	enabledBody := []byte("multi_llm:\n  enabled: true\n  providers:\n    - name: p0\n      model: m0\n      tools: true\n    - name: p1\n      model: m1\n      tools: true\n")
+	if err := os.WriteFile(path, enabledBody, 0o600); err != nil {
+		t.Fatalf("write enabled MultiLLM config: %v", err)
+	}
+	if _, _, err := reloader.Reload(); err != nil {
+		t.Fatalf("enable MultiLLM reload failed: %v", err)
+	}
+	_, fallback := missionEng.AgentSnapshot()
+	if fallback == nil || fallback == startupFallback {
+		t.Fatal("enabled MultiLLM did not install its reload-specific fallback")
+	}
+	// Fresh startup installs a fallback only for a provider list with a second entry.
+	// A disabled one-provider YAML must therefore clear both previous generations.
+	disabledBody := []byte("multi_llm:\n  enabled: false\n  providers:\n    - name: p0\n      model: m0\n      tools: true\n")
+	if err := os.WriteFile(path, disabledBody, 0o600); err != nil {
+		t.Fatalf("write single-provider config: %v", err)
+	}
+	if _, _, err := reloader.Reload(); err != nil {
+		t.Fatalf("single-provider reload failed: %v", err)
+	}
+	primary, fallback := missionEng.AgentSnapshot()
+	if fallback != nil {
+		t.Errorf("single-provider fallback = %T, want fresh-start nil", fallback)
+	}
+	if _, ok := primary.(*missionengine.StubAgent); !ok {
+		t.Errorf("default primary = %T, want fresh-start *missionengine.StubAgent", primary)
+	}
+}
+
+func TestBuildReloadAgents_MultiLLMFallbackFollowsStartupProviderList(t *testing.T) {
 	clearReloadTestEnvironment(t)
 	bus := eventbus.New()
 	defer bus.Shutdown()
@@ -250,12 +297,17 @@ func TestBuildReloadAgents_MultiLLMFallbackOnlyWhenEnabled(t *testing.T) {
 	cfg.MultiLLM.Enabled = false
 	cfg.MultiLLM.Providers = providers
 	_, fallback := buildReloadAgents(cfg, bus)
-	if fallback != nil {
-		t.Errorf("disabled MultiLLM fallback = %T, want nil", fallback)
+	if _, ok := fallback.(*missionengine.GoalAgent); !ok {
+		t.Errorf("disabled two-provider fresh-start fallback = %T, want *missionengine.GoalAgent", fallback)
 	}
 	cfg.MultiLLM.Enabled = true
 	_, fallback = buildReloadAgents(cfg, bus)
 	if _, ok := fallback.(*missionengine.GoalAgent); !ok {
-		t.Errorf("enabled MultiLLM fallback = %T, want *missionengine.GoalAgent", fallback)
+		t.Errorf("enabled two-provider fallback = %T, want *missionengine.GoalAgent", fallback)
+	}
+	cfg.MultiLLM.Providers = providers[:1]
+	_, fallback = buildReloadAgents(cfg, bus)
+	if fallback != nil {
+		t.Errorf("single-provider fallback = %T, want nil", fallback)
 	}
 }

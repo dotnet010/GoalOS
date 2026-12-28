@@ -79,6 +79,7 @@ readonly SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 readonly REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 readonly DELIM=$'\t'  # TAB——不会出现在 YAML 值或 grep 模式中
+readonly GHOST_EXEMPTIONS="$SCRIPT_DIR/resolution-ghost-exemptions.tsv"
 
 # ─── 路径自适应（R-1052）───
 # 三种布局:
@@ -640,6 +641,54 @@ build_exempt_nums() {
     rm -f "$raw" "$err"
 }
 
+# 只向幽灵检测附加受控闸口豁免；编号连续性不得读取此清单。
+# 格式：精确 R-token TAB 非空用途。缺失、拒读、重复、额外列均为脚本错误。
+append_ghost_gate_exemptions() {
+    local list="$1" out="$2"
+    local err rc=0
+    err=$(mktemp)
+    if [ ! -r "$list" ]; then
+        log_error "幽灵闸口豁免清单不可读: $list"
+        rm -f "$err"
+        return 2
+    fi
+    awk -F '\t' '
+        {
+            sub(/\r$/, "", $0)
+            if (NF != 2) {
+                print "ghost gate exemption requires exactly token TAB purpose at line " NR > "/dev/stderr"
+                exit 2
+            }
+            if ($1 !~ /^R-[1-9][0-9]*$/) {
+                print "invalid ghost gate exemption token at line " NR > "/dev/stderr"
+                exit 2
+            }
+            if ($2 ~ /^[[:space:]]*$/) {
+                print "empty ghost gate exemption purpose at line " NR > "/dev/stderr"
+                exit 2
+            }
+            if (seen[$1]++) {
+                print "duplicate ghost gate exemption token at line " NR > "/dev/stderr"
+                exit 2
+            }
+            print substr($1, 3) + 0
+        }
+    ' "$list" >> "$out" 2> "$err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$err" >&2
+        rm -f "$err"
+        return 2
+    fi
+    rc=0
+    sort -n -u "$out" -o "$out" 2> "$err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$err" >&2
+        rm -f "$err"
+        return 2
+    fi
+    rm -f "$err"
+}
+
 # =============================================================================
 # 函数: check_s_token_coverage [resolutions_yaml]
 # 用途: S 决议 token 完备性机检（会议 #200 S'-31 + 会议 #201 F-16 接线）。
@@ -767,6 +816,12 @@ check_ghost_resolutions() {
         rm -rf "$tmpdir"
         return 2
     fi
+    rc=0
+    append_ghost_gate_exemptions "$GHOST_EXEMPTIONS" "$exempt_nums" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rm -rf "$tmpdir"
+        return 2
+    fi
 
     # Step 2：NUL 候选清单 + 明确既有排除项；不得新增目录/报告名通配剪枝。
     rc=0
@@ -846,7 +901,7 @@ check_ghost_resolutions() {
         rc=0
         grep -q "^$num$" "$exempt_nums" 2> "$err" || rc=$?
         if [ "$rc" -eq 0 ]; then
-            log_verbose "R-$num: 空号区间内——已注释"
+            log_verbose "R-$num: 在幽灵检测显式豁免集合内"
             continue
         elif [ "$rc" -gt 1 ]; then
             cat "$err" >&2
@@ -1013,6 +1068,18 @@ validate_environment() {
     # 检查 resolutions.yaml 基本格式
     if ! grep -qE '^resolutions:' "$RESOLUTIONS" 2>/dev/null; then
         log_error "resolutions.yaml 格式错误——缺少 'resolutions:' 顶级键"
+        exit 2
+    fi
+
+    # 幽灵闸口专用清单在两种布局下都必须可读且结构合法；repo-only 不得跳过校验。
+    local ghost_gate_nums
+    ghost_gate_nums=$(mktemp)
+    if ! append_ghost_gate_exemptions "$GHOST_EXEMPTIONS" "$ghost_gate_nums"; then
+        rm -f "$ghost_gate_nums"
+        exit 2
+    fi
+    if ! rm -f "$ghost_gate_nums"; then
+        log_error "无法清理幽灵闸口校验临时文件"
         exit 2
     fi
 

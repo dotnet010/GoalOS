@@ -19,29 +19,24 @@ import (
 // orderMu 只在链接令牌时短暂持有；ConfigReloaded Publish 期间不持任何协调器锁。
 // 禁止从同步 ConfigReloaded handler 内同步发起新重载；异步 handoff 必须等待上一代完成。
 type configReloadCoordinator struct {
-	api             *daemon.Handler
-	cfg             *config.Config
-	bus             *eventbus.EventBus
-	missionEng      *missionengine.Engine
-	configPath      string
-	orderMu         sync.Mutex
-	publishTail     chan struct{}
-	beforeWait      func() // 仅供并发测试观察令牌等待点；生产保持 nil。
-	beforePublish   func() // 仅供并发测试观察实际 Publish；生产保持 nil。
-	startupFallback missionengine.Agent
+	api           *daemon.Handler
+	cfg           *config.Config
+	bus           *eventbus.EventBus
+	missionEng    *missionengine.Engine
+	configPath    string
+	orderMu       sync.Mutex
+	publishTail   chan struct{}
+	beforeWait    func() // 仅供并发测试观察令牌等待点；生产保持 nil。
+	beforePublish func() // 仅供并发测试观察实际 Publish；生产保持 nil。
 }
 
 func newConfigReloadCoordinator(api *daemon.Handler, cfg *config.Config, bus *eventbus.EventBus,
 	missionEng *missionengine.Engine, configPath string) *configReloadCoordinator {
 	tail := make(chan struct{})
 	close(tail)
-	var startupFallback missionengine.Agent
-	if missionEng != nil {
-		_, startupFallback = missionEng.AgentSnapshot()
-	}
 	return &configReloadCoordinator{
 		api: api, cfg: cfg, bus: bus, missionEng: missionEng,
-		configPath: configPath, publishTail: tail, startupFallback: startupFallback,
+		configPath: configPath, publishTail: tail,
 	}
 }
 
@@ -67,12 +62,8 @@ func (r *configReloadCoordinator) Reload() (*config.Config, int64, error) {
 	snapshot := r.cfg.Snapshot()
 	primary, fallback := buildReloadAgents(snapshot, r.bus)
 	if r.missionEng != nil {
-		chosenFallback := r.startupFallback
-		if fallback != nil {
-			chosenFallback = fallback
-		}
-		// 主/备必须同代对换；关闭 MultiLLM 时恢复 startup fallback 而非上一代 reload fallback。
-		r.missionEng.SetAgents(primary, chosenFallback)
+		// main 启动与 reload 使用同一 Agent/fallback 构造结果，并同代更新 autoConfirm。
+		r.missionEng.SetAgentsAndAutoConfirm(primary, fallback, snapshot.Daemon.AutonomyLevel == "autonomous")
 	}
 	generation := r.api.IncrementConfigGeneration()
 	if r.beforePublish != nil {
@@ -96,7 +87,7 @@ func reloadFromSIGHUP(r *configReloadCoordinator) (*config.Config, error) {
 	return snapshot, err
 }
 
-// buildReloadAgents 保持 main HTTP reload 的 provider/端点行为；只构造客户端，不发送模型请求。
+// buildReloadAgents 是 main 启动与 reload 共用的纯构造器；不发送模型请求。
 func buildReloadAgents(snapshot *config.Config, bus *eventbus.EventBus) (missionengine.Agent, missionengine.Agent) {
 	llm := snapshot.LLM
 	apiKey := os.Getenv(llm.APIKeyEnv)
@@ -133,17 +124,16 @@ func buildReloadAgents(snapshot *config.Config, bus *eventbus.EventBus) (mission
 		}
 		primary = missionengine.NewGoalAgentWithBus(missionengine.NewCloudLLMClient(baseURL, apiKey, model, maxTokens), bus)
 	default:
-		// 保持 main HTTP reload 的非 Ollama 行为：BaseURL 为空时由 Cloud client 解析默认端点，
-		// 不把已配置 provider 静默降级为 StubAgent。
-		baseURL := llm.BaseURL
-		primary = missionengine.NewGoalAgentWithBus(missionengine.NewCloudLLMClient(baseURL, apiKey, model, maxTokens), bus)
+		// 与 main 的 fresh-start 默认行为一致：未配置 Provider/端点时保持 StubAgent。
+		primary = missionengine.NewStubAgent()
 	}
 	if goalAgent, ok := primary.(*missionengine.GoalAgent); ok {
 		goalAgent.SetPlanTimeout(llm.PlanTimeout)
 	}
 
 	var fallback missionengine.Agent
-	if snapshot.MultiLLM.Enabled && len(snapshot.MultiLLM.Providers) > 1 {
+	// 与 fresh-start 一致：Provider 列表第二项即启动 fallback；不得残留上一代 reload fallback。
+	if len(snapshot.MultiLLM.Providers) > 1 {
 		provider := snapshot.MultiLLM.Providers[1]
 		fallbackTokens := provider.MaxTokens
 		if fallbackTokens == 0 {

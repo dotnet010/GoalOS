@@ -169,6 +169,18 @@ func (e *Engine) SetAgents(primary, fallback Agent) {
 	}
 }
 
+// SetAgentsAndAutoConfirm 原子替换规划 Agent 对与自动确认策略，避免重载代际混搭。
+func (e *Engine) SetAgentsAndAutoConfirm(primary, fallback Agent, autoConfirm bool) {
+	e.agentMu.Lock()
+	e.agent = primary
+	e.fallbackAgent = fallback
+	e.autoConfirm = autoConfirm
+	e.agentMu.Unlock()
+	if primary != nil {
+		log.Printf("[MissionEngine] agents hot-swapped to %T (fallback=%T, autoConfirm=%t)", primary, fallback, autoConfirm)
+	}
+}
+
 func (e *Engine) agentSnapshot() (Agent, Agent) {
 	e.agentMu.RLock()
 	defer e.agentMu.RUnlock()
@@ -196,7 +208,15 @@ func (e *Engine) SetFlowComposer(fc interface{}) {
 // SetAutoConfirm 设置是否自动确认 MissionGraph（B10）。
 // autonomous 模式 → true。否则等待用户确认。
 func (e *Engine) SetAutoConfirm(auto bool) {
+	e.agentMu.Lock()
 	e.autoConfirm = auto
+	e.agentMu.Unlock()
+}
+
+func (e *Engine) autoConfirmSnapshot() bool {
+	e.agentMu.RLock()
+	defer e.agentMu.RUnlock()
+	return e.autoConfirm
 }
 
 // Start subscribes to PlanRequested and begins processing.
@@ -486,7 +506,7 @@ func (e *Engine) publishGraph(goalID string, graph *MissionGraph) {
 	})
 
 	// v0.2.2 W6 B10: autonomous 模式自动确认，否则等待用户确认
-	if e.autoConfirm {
+	if e.autoConfirmSnapshot() {
 		e.publish(events.Event{
 			Type:   events.TypeUserConfirmed,
 			GoalID: goalID,

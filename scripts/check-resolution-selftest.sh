@@ -17,6 +17,7 @@ make_fixture() {
     local root="$1"
     mkdir -p "$root/GoalOS/scripts/toolcheck" "$root/GoalOS/vendor/gopkg.in/yaml.v3" "$root/开发文档"
     cp "$SCRIPT_DIR/check-resolution-propagation.sh" "$root/GoalOS/scripts/"
+    cp "$SCRIPT_DIR/resolution-ghost-exemptions.tsv" "$root/GoalOS/scripts/"
     cp "$REPO_DIR/go.mod" "$root/GoalOS/go.mod"
     cp "$REPO_DIR/vendor/modules.txt" "$root/GoalOS/vendor/modules.txt"
     cp "$REPO_DIR/vendor/gopkg.in/yaml.v3"/*.go "$root/GoalOS/vendor/gopkg.in/yaml.v3/"
@@ -32,7 +33,6 @@ write_resolutions() {
         printf 'resolutions:\n'
         if [ "$empty_comments" != "yes" ]; then
             printf '  # R-3291: 空号——历史行号锚点误写\n'
-            printf '  # R-999999: 空号——已退役受控幽灵测试编号\n'
         fi
         printf '  R-394:\n'
         printf '    desc: "%s"\n' "$tokens"
@@ -108,6 +108,15 @@ cases=0
 read_errors=0
 pattern_errors=0
 ghost_removals=0
+gate_list_errors=0
+
+# 真实正本范围：受控测试号只能在单行闸口清单中，不得回流 resolutions.yaml。
+if ! awk 'index($0, "R-999999") { bad = 1 } END { exit bad ? 1 : 0 }' "$REPO_DIR/resolutions.yaml"; then
+    fail "controlled ghost token leaked into resolutions.yaml"
+fi
+if ! awk -F '\t' 'NF == 2 && $1 == "R-999999" && $2 != "" { count++ } END { exit !(NR == 1 && count == 1) }' "$SCRIPT_DIR/resolution-ghost-exemptions.tsv"; then
+    fail "ghost gate list must contain exactly the approved single row with purpose"
+fi
 
 # 空格路径 + 两个精确空号 + 完整脚本其他阶段。
 root="$TMP_ROOT/whitespace-exemptions"
@@ -152,13 +161,19 @@ for rule_kind in must_exist must_not_exist; do
     pattern_errors=$((pattern_errors + 1))
 done
 
-# 逐个移除单个空号，保留另一个：对应编号必须重新成为幽灵（逐条反例）。
+# 逐个移除单个豁免，保留另一个：对应编号必须重新成为幽灵（逐条反例）。
+# R-3291 来自 resolutions 空号注释；受控测试号只来自闸口专用清单。
 for token in R-3291 R-999999; do
     root="$TMP_ROOT/remove-$token"
     make_fixture "$root"
     write_resolutions "$root" no ""
-    grep -v "^  # $token:" "$root/GoalOS/resolutions.yaml" > "$root/GoalOS/resolutions.filtered"
-    mv "$root/GoalOS/resolutions.filtered" "$root/GoalOS/resolutions.yaml"
+    if [ "$token" = "R-3291" ]; then
+        grep -v "^  # $token:" "$root/GoalOS/resolutions.yaml" > "$root/GoalOS/resolutions.filtered"
+        mv "$root/GoalOS/resolutions.filtered" "$root/GoalOS/resolutions.yaml"
+    else
+        # 清单只有这个受控条目；显式置空模拟该条目被移除，避免 grep 无剩余行 rc=1 抢跑。
+        : > "$root/GoalOS/scripts/resolution-ghost-exemptions.tsv"
+    fi
     printf '# fixture\n---\nR-3291 R-999999\n' > "$root/开发文档/PROGRESS.md"
     run_expect 1 "$root" "removed only $token exemption"
     grep -q "$token" "$root/result.log" || fail "missing ghost after removing only $token"
@@ -168,6 +183,58 @@ for token in R-3291 R-999999; do
         fail "other exemption was not preserved: $other"
     fi
     ghost_removals=$((ghost_removals + 1))
+done
+
+# 闸口专用清单本身必须 fail-closed：缺失、 malformed、不可读均为脚本错误。
+for list_case in missing malformed unreadable; do
+    root="$TMP_ROOT/ghost-list-$list_case"
+    make_fixture "$root"
+    write_resolutions "$root" no ""
+    printf '# fixture\n---\nR-394\n' > "$root/开发文档/PROGRESS.md"
+    case "$list_case" in
+        missing)
+            rm "$root/GoalOS/scripts/resolution-ghost-exemptions.tsv"
+            run_expect 2 "$root" "missing ghost gate exemption list"
+            ;;
+        malformed)
+            printf 'R-999999\n' > "$root/GoalOS/scripts/resolution-ghost-exemptions.tsv"
+            run_expect 2 "$root" "malformed ghost gate exemption list"
+            ;;
+        unreadable)
+            target="$root/GoalOS/scripts/resolution-ghost-exemptions.tsv"
+            deny_file "$target"
+            assert_unreadable "$target"
+            run_expect 2 "$root" "unreadable ghost gate exemption list"
+            restore_file "$target"
+            ;;
+    esac
+    gate_list_errors=$((gate_list_errors + 1))
+done
+
+# repo-only 也必须在 SKIP 前校验清单，不能用开发文档缺失掩盖闸口错误。
+for list_case in missing malformed unreadable; do
+    root="$TMP_ROOT/repo-only-ghost-list-$list_case"
+    make_fixture "$root"
+    write_resolutions "$root" no ""
+    rm -rf "$root/开发文档"
+    case "$list_case" in
+        missing)
+            rm "$root/GoalOS/scripts/resolution-ghost-exemptions.tsv"
+            run_expect 2 "$root" "repo-only missing ghost gate exemption list"
+            ;;
+        malformed)
+            printf 'R-999999\n' > "$root/GoalOS/scripts/resolution-ghost-exemptions.tsv"
+            run_expect 2 "$root" "repo-only malformed ghost gate exemption list"
+            ;;
+        unreadable)
+            target="$root/GoalOS/scripts/resolution-ghost-exemptions.tsv"
+            deny_file "$target"
+            assert_unreadable "$target"
+            run_expect 2 "$root" "repo-only unreadable ghost gate exemption list"
+            restore_file "$target"
+            ;;
+    esac
+    gate_list_errors=$((gate_list_errors + 1))
 done
 
 # Layer 1 读取失败必须 exit 2 并带层1标记。
@@ -210,4 +277,4 @@ make_fixture "$root"
 write_resolutions "$root" no ""
 run_expect 2 "$root" "missing resolutions YAML" "$root/GoalOS/definitely-missing.yaml"
 
-printf 'RESOLUTION_SELFTEST_PASS cases=%d ghost_removals=%d read_errors=%d pattern_errors=%d\n' "$cases" "$ghost_removals" "$read_errors" "$pattern_errors"
+printf 'RESOLUTION_SELFTEST_PASS cases=%d ghost_removals=%d gate_list_errors=%d read_errors=%d pattern_errors=%d\n' "$cases" "$ghost_removals" "$gate_list_errors" "$read_errors" "$pattern_errors"

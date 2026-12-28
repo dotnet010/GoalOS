@@ -18,8 +18,12 @@
 #   开发回环目标（build/test/race/daemon）不钉——不产指纹制品，保持 go 工具原生行为。
 ifeq ($(OS),Windows_NT)
 EXE_EXT := .exe
+# Windows AppContainer/NamedPipe/ACL 原型共享原生全局资源；仅 Windows 串行包。
+RACE_PACKAGE_FLAGS := -p 1
 else
 EXE_EXT :=
+# Linux/macOS 保持 go test 默认包级并行，不继承 Windows 资源隔离。
+RACE_PACKAGE_FLAGS :=
 endif
 
 build:
@@ -29,10 +33,9 @@ test:
 	go test -count=1 -timeout 120s ./...
 
 race:
-	# Windows AppContainer/NamedPipe/ACL 原型共享原生全局资源；串行包执行只隔离测试资源，不减少任何测试面。
-	go test -p 1 -count=1 -timeout 120s -race ./...
+	go test $(RACE_PACKAGE_FLAGS) -count=1 -timeout 120s -race ./...
 	@echo "=== prototype 族（构建 tag 隔离——不进发布二进制；W7 T2 出数闸=R-1478-3） ==="
-	go test -p 1 -count=1 -timeout 60s -tags prototype ./prototype/
+	go test $(RACE_PACKAGE_FLAGS) -count=1 -timeout 60s -tags prototype ./prototype/
 
 lint:
 	go vet ./...
@@ -73,7 +76,7 @@ test-xinchuang: build-plugins
 		echo "test-xinchuang: 仅限 linux（当前 GOOS=$$(go env GOOS)）——darwin+xinchuang 为编译错误（platformBackend 重声明），windows 面不适用"; \
 		exit 1; \
 	fi
-	go test -p 1 -count=1 -v -timeout 300s -tags xinchuang ./internal/...
+	go test -count=1 -v -timeout 300s -tags xinchuang ./internal/...
 
 deadcode:
 	@which staticcheck > /dev/null 2>&1 || (echo "install staticcheck: go install honnef.co/go/tools/cmd/staticcheck@v0.7.0  # 钉版本：v0.8.0 起要求 Go >= 1.26" && exit 1)

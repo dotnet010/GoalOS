@@ -375,23 +375,21 @@ func (cfg *Config) Reload(path string) error {
 
 	cfg.reloadMu.Lock()
 	defer cfg.reloadMu.Unlock()
-	cfg.mu.RLock()
-	oldPort := cfg.Daemon.Port
-	candidate := cfg.cloneUnlocked()
-	cfg.mu.RUnlock()
+	// 重载必须等价于用新 YAML 重启：从默认配置重建，而不是把已删除的
+	// YAML 键从上一代 live 状态继续带入。运行期开关只影响当前进程，不得成为候选底稿。
+	candidate := Default()
 
 	if err := loadYAML(path, candidate); err != nil {
 		return fmt.Errorf("config: reload failed: %w", err)
 	}
 	applyEnv(candidate)
-	// 监听端口由当前 socket 生命周期持有；环境变量也不得在 Reload 时换绑。
-	candidate.Daemon.Port = oldPort
-	// R-1060: 热重载路径强制校验（D-7）。非法候选在提交前拒绝。
+	// 先按新 YAML/环境验证完整候选，非法端口不得被当前监听值掩盖。
 	if err := candidate.Validate(); err != nil {
 		return fmt.Errorf("config: reload 校验失败: %w", err)
 	}
 
 	cfg.mu.Lock()
+	// 监听端口由当前 socket 生命周期持有；验证通过后才保留当前绑定值。
 	candidate.Daemon.Port = cfg.Daemon.Port
 	cfg.commitUnlocked(candidate)
 	cfg.mu.Unlock()

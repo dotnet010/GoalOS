@@ -287,70 +287,12 @@ func main() {
 	log.Printf(`{"level":"INFO","ts":"%s","msg":"Step 8.5: Skill infrastructure (%d loaded)"}`, time.Now().Format(time.RFC3339), skillRegistry.Count())
 	_ = skillRegistry // v1.2: 接入 Gate 评估
 
-	// Step 9: Agent 选择。优先级：daemon.yaml > 环境变量 > StubAgent。
-	// 设计依据：R241（Ollama URL 可配置）、R251（Anthropic Provider）。
-	var agent missionengine.Agent = missionengine.NewStubAgent()
-	agentName := "StubAgent(fallback)"
-
-	switch {
-	case cfg.LLM.Provider == "ollama" || os.Getenv("OLLAMA_MODEL") != "":
-		model := cfg.LLM.Model
-		if m := os.Getenv("OLLAMA_MODEL"); m != "" {
-			model = m
-		}
-		baseURL := cfg.LLM.BaseURL
-		if baseURL == "" {
-			baseURL = "http://localhost:11434"
-		}
-		ollamaClient := missionengine.NewOllamaClient(model, baseURL, cfg.LLM.MaxTokens)
-		agent = missionengine.NewGoalAgentWithBus(ollamaClient, bus)
-		agentName = "GoalAgent+Ollama(" + model + ")"
-
-	case cfg.LLM.BaseURL != "" || os.Getenv("GOALOS_LLM_BASE_URL") != "":
-		baseURL := cfg.LLM.BaseURL
-		if u := os.Getenv("GOALOS_LLM_BASE_URL"); u != "" {
-			baseURL = u
-		}
-		// E6: 优先级——config指定env > GOALOS_LLM_API_KEY > config文件值
-		apiKey := os.Getenv(cfg.LLM.APIKeyEnv)
-		if apiKey == "" {
-			apiKey = os.Getenv("GOALOS_LLM_API_KEY")
-		}
-		if apiKey == "" {
-			apiKey = cfg.LLM.APIKey
-		}
-		model := cfg.LLM.Model
-		if m := os.Getenv("GOALOS_LLM_MODEL"); m != "" {
-			model = m
-		}
-		// [FIXED] 增加 maxTokens 参数（从配置读取，默认 8192）
-		maxTokens := cfg.LLM.MaxTokens
-		if maxTokens == 0 {
-			maxTokens = 16384
-		}
-		cloudClient := missionengine.NewCloudLLMClient(baseURL, apiKey, model, maxTokens)
-		agent = missionengine.NewGoalAgentWithBus(cloudClient, bus)
-		agentName = "GoalAgent+Cloud(" + model + ")"
-	}
-	// Plan 阶段超时通过配置文件 plan_timeout 设置
-	if ga, ok := agent.(*missionengine.GoalAgent); ok {
-		ga.SetPlanTimeout(cfg.LLM.PlanTimeout)
-	}
-	missionEng := missionengine.New(bus, agent)
+	// Step 9: main 启动与 reload 共用同一纯构造器，确保新 YAML 重启状态一致。
+	primary, fallback := buildReloadAgents(cfg, bus)
+	agentName := fmt.Sprintf("%T", primary)
+	missionEng := missionengine.New(bus, nil)
 	missionEng.SetFlowComposer(flowComposer) // A18: FlowComposer 接入
-	// v0.2.2 W6 B10: autonomous 模式自动确认 MissionGraph
-	missionEng.SetAutoConfirm(cfg.Daemon.AutonomyLevel == "autonomous")
-	// v0.2.2 W8 B13: 设置回退 Provider（Multi-LLM 配置的第二 Provider）
-	if len(cfg.MultiLLM.Providers) > 1 {
-		p := cfg.MultiLLM.Providers[1]
-		mt := p.MaxTokens
-		if mt == 0 {
-			mt = 16384
-		}
-		fallbackClient := missionengine.NewCloudLLMClient(p.BaseURL, p.APIKey, p.Model, mt)
-		missionEng.SetFallbackAgent(missionengine.NewGoalAgentWithBus(fallbackClient, bus))
-		log.Printf("[Daemon] B13: fallback provider set: %s/%s", p.Name, p.Model)
-	}
+	missionEng.SetAgentsAndAutoConfirm(primary, fallback, cfg.Daemon.AutonomyLevel == "autonomous")
 	missionEng.Start()
 	log.Printf(`{"level":"INFO","ts":"%s","msg":"Step 9: Mission Engine registered (%s)"}`, time.Now().Format(time.RFC3339), agentName)
 
@@ -541,13 +483,14 @@ func main() {
 	// 绑定，再启动 Serve goroutine 与 UDS 通道。此前 ListenAndServe 在 goroutine 内
 	// 异步 EADDRINUSE→log.Fatalf，进程在 UDS 监听器创建之后才死——残留
 	// daemon.sock 与 pid 文件（虽自愈，但启动序列不干净）。
-	tcpListener, err := net.Listen("tcp", fmt.Sprintf("localhost:%d", cfg.Daemon.Port))
+	boundPort := cfg.Snapshot().Daemon.Port
+	tcpListener, err := net.Listen("tcp", fmt.Sprintf("localhost:%d", boundPort))
 	if err != nil {
 		log.Fatalf("HTTP: %v（EADDRINUSE=大声失败，R-1378 同源）", err)
 	}
 	server := &http.Server{Handler: mux}
 	go func() {
-		log.Printf(`{"level":"INFO","ts":"%s","msg":"Step 13: HTTP on localhost:%d"}`, time.Now().Format(time.RFC3339), cfg.Daemon.Port)
+		log.Printf(`{"level":"INFO","ts":"%s","msg":"Step 13: HTTP on localhost:%d"}`, time.Now().Format(time.RFC3339), boundPort)
 		if err := server.Serve(tcpListener); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("HTTP: %v", err)
 		}
@@ -556,7 +499,7 @@ func main() {
 	// R-1378/R-1322: UDS 治理通道——审批族端点 UDS-only，治理面不暴露于 TCP。
 	// EADDRINUSE=大声失败（R-1378——不静默降级）。单实例已由 pid lock 保证
 	// （Step 0 先于本段），故已存在的 socket 文件必为上次退出遗留，可安全重建。
-	socketPath := cfg.Daemon.SocketPath
+	socketPath := cfg.Snapshot().Daemon.SocketPath
 	if strings.HasPrefix(socketPath, "~/") {
 		socketPath = filepath.Join(home, strings.TrimPrefix(socketPath, "~/"))
 	}
@@ -577,7 +520,7 @@ func main() {
 	}()
 
 	bus.Publish(events.Event{Type: events.TypeSystemStarted, Source: "daemon", Seq: 0,
-		Payload: map[string]interface{}{"pid": os.Getpid(), "port": cfg.Daemon.Port}})
+		Payload: map[string]interface{}{"pid": os.Getpid(), "port": boundPort}})
 	log.Printf(`{"level":"INFO","ts":"%s","msg":"Step 14: SystemStarted"}`, time.Now().Format(time.RFC3339))
 	// SIGHUP 热加载配置（v0.1.0 UX1）
 	go func() {
@@ -599,7 +542,7 @@ func main() {
 	gov.Stop() // H18: 停止 auditFlushLoop + revokedTokensCleanup
 	bus.Shutdown()
 	log.Printf(`{"level":"INFO","ts":"%s","msg":"EventBus stopped."}`, time.Now().Format(time.RFC3339))
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Daemon.ShutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Snapshot().Daemon.ShutdownTimeout)
 	defer cancel()
 	api.SetShutdownHook(func() { cancel() })
 	server.Shutdown(shutdownCtx)
