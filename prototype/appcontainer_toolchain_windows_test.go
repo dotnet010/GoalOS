@@ -100,6 +100,34 @@ func main() {
 }
 `
 
+// stagePythonRuntime 只复制本测试真实启动/import 所需文件，避免对含大量第三方包的安装根授予/回收 ACE。
+// 文件集合来自同命令 python -v 的实际导入证据；A1 未授予反例与 A2 授予用例仍运行同一真实解释器。
+func stagePythonRuntime(t *testing.T, installedExe string) (stagedExe, stagedRoot string, fileCount int) {
+	t.Helper()
+	required := []string{
+		"python.exe", "python3.dll", "python312.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+		"Lib/os.py", // Windows Python home 探测锚点；即使 os 为 frozen module 也必须有源文件。
+		"Lib/encodings/__init__.py", "Lib/encodings/aliases.py", "Lib/encodings/utf_8.py",
+		"Lib/encodings/gbk.py", "Lib/encodings/utf_8_sig.py",
+	}
+	stagedRoot = filepath.Join(t.TempDir(), "python-runtime")
+	for _, name := range required {
+		source := filepath.Join(filepath.Dir(installedExe), filepath.FromSlash(name))
+		target := filepath.Join(stagedRoot, filepath.FromSlash(name))
+		data, err := os.ReadFile(source)
+		if err != nil {
+			t.Fatalf("read required Python runtime file %s: %v", name, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			t.Fatalf("mkdir staged Python runtime: %v", err)
+		}
+		if err := os.WriteFile(target, data, 0644); err != nil {
+			t.Fatalf("write staged Python runtime file %s: %v", name, err)
+		}
+	}
+	return filepath.Join(stagedRoot, "python.exe"), stagedRoot, len(required)
+}
+
 // TestAppContainer_DependencyLoad 疑虑(1)裁决——真实解释器依赖加载面。
 func TestAppContainer_DependencyLoad(t *testing.T) {
 	const profile = "GoalOS-Spike-AC-Dep"
@@ -114,20 +142,20 @@ func TestAppContainer_DependencyLoad(t *testing.T) {
 	if pyErr != nil {
 		t.Skip("python 不在 PATH——跳过 python 靶")
 	}
-	t.Logf("靶标: python=%s node=%v", pythonExe, nodeExe)
-	pyRoot := filepath.Dir(pythonExe)
+	pythonExe, pyRoot, runtimeFiles := stagePythonRuntime(t, pythonExe)
+	t.Logf("靶标: staged-python=%s runtime-files=%d node=%v", pythonExe, runtimeFiles, nodeExe)
 
 	// —— A1. python 未授予：loader 面裁决（预期=启动即死，记录精确失败签名）——
 	code, out := runInAppContainer(t, sid, `"`+pythonExe+`" -c "print('py-ac-ok')"`, 60*time.Second)
 	if code == 0 && strings.Contains(out, "py-ac-ok") {
-		t.Logf("A1 CRITICAL-反预期：python 未授予即跑通——用户目录读面比测绘所示更宽: %q", strings.TrimSpace(out))
+		t.Fatalf("A1 CRITICAL-隔离反例：python 未授予即跑通——专用运行目录读面越界: %q", strings.TrimSpace(out))
 	} else {
 		t.Logf("A1 python 未授予=失败（exit=%d 0x%08X）out=%q", code, uint32(code), strings.TrimSpace(out))
 	}
 
-	// —— A2. 授予安装根 RX：工具链完整跑通 ——
-	icaclsGrant(t, sidStr, pyRoot, "(OI)(CI)(RX)", false)
-	defer icaclsGrant(t, sidStr, pyRoot, "", true)
+	// —— A2. 只授予专用小目录 RX：工具链完整跑通 ——
+	icaclsGrantTree(t, sidStr, pyRoot, "(OI)(CI)(RX)", false)
+	defer icaclsGrantTree(t, sidStr, pyRoot, "", true)
 	code, out = runInAppContainer(t, sid, `"`+pythonExe+`" -c "import sys; print('py-ac-ok', sys.version_info[0], sys.version_info[1])"`, 60*time.Second)
 	if code != 0 || !strings.Contains(out, "py-ac-ok") {
 		t.Fatalf("A2：授予后 python 仍失败——「最小运行时授权集」解法存疑: exit=%d %q", code, out)
@@ -169,7 +197,7 @@ func TestAppContainer_Loopback(t *testing.T) {
 	listenOut := filepath.Join(base, "listener.out")
 	pi := spawnInAppContainer(t, sid, `"`+probe+`" listen `+addr, listenOut)
 	defer killAndWait(t, pi)
-	time.Sleep(2 * time.Second) // 等监听就绪
+	waitForFileContains(t, listenOut, "LISTENING", 2*time.Second) // 等监听就绪
 	code, out = runInAppContainer(t, sid, `"`+probe+`" dial `+addr, 30*time.Second)
 	s2 := "拒"
 	if strings.Contains(out, "DIAL-OK") {
@@ -200,7 +228,7 @@ func TestAppContainer_Loopback(t *testing.T) {
 	listenOut4 := filepath.Join(base, "listener4.out")
 	pi4 := spawnInAppContainer(t, sid, `"`+probe+`" listen `+addr4, listenOut4)
 	defer killAndWait(t, pi4)
-	time.Sleep(2 * time.Second)
+	waitForFileContains(t, listenOut4, "LISTENING", 2*time.Second)
 	conn4, dialErr := net.DialTimeout("tcp", addr4, 5*time.Second)
 	s4 := "拒"
 	if dialErr == nil {

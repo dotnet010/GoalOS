@@ -197,7 +197,9 @@ func TestMain(m *testing.M) {
 		_ = os.WriteFile(os.Args[4], []byte(result), 0600)
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	cleanupDynamicBinary()
+	os.Exit(code)
 }
 
 // childMain 受限子进程证据面：(1)TokenElevation=0 自证非管理员 (2)嵌套再调

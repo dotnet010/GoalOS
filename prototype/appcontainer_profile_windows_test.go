@@ -39,7 +39,7 @@ func TestAppContainer_ProfileLifecycle(t *testing.T) {
 
 	// —— P1. 活进程持 profile 时删除：机器作答，不预设（顾问预言=SHARING_VIOLATION/ACCESS_DENIED）——
 	pi := spawnInAppContainer(t, sid, `"`+sleeper+`"`, base+`\sleeper.out`)
-	time.Sleep(1500 * time.Millisecond) // 让子进程真实跑起来（profile hive 加载）
+	waitForFileContains(t, base+`\sleeper.out`, "SLEEPER-UP", 1500*time.Millisecond)
 	delErr := deleteProfileE(profile)
 	if delErr == nil {
 		t.Logf("P1 实机：活进程持 profile 时删除=成功（HRESULT S_OK）——顾问预警的句柄锁阻断在本构建（26200）未出现；残留风险面=崩溃未来得及删，非删除被阻塞")

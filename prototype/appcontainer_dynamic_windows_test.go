@@ -18,10 +18,12 @@
 package prototype
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -76,10 +78,46 @@ func buildBinary(t *testing.T, dir, name, source string) string {
 	return exe
 }
 
-// buildDynamicBinary 兼容包装（hello 探针源）。
+var sharedDynamicBinary struct {
+	once sync.Once
+	dir  string
+	exe  string
+	err  error
+}
+
+// buildDynamicBinary 复用同一 hello 探针，避免每个场景都产生新的构建/病毒扫描文件。
+// dir/name 保留兼容旧调用；数据目录仍由调用方独立创建和授权，执行路径不影响数据隔离断言。
 func buildDynamicBinary(t *testing.T, dir, name string) string {
 	t.Helper()
-	return buildBinary(t, dir, name, helloSource)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	sharedDynamicBinary.once.Do(func() {
+		sharedDynamicBinary.dir, sharedDynamicBinary.err = os.MkdirTemp("", "goalos-hello-")
+		if sharedDynamicBinary.err != nil {
+			return
+		}
+		src := filepath.Join(sharedDynamicBinary.dir, "hello.go")
+		if err := os.WriteFile(src, []byte(helloSource), 0644); err != nil {
+			sharedDynamicBinary.err = err
+			return
+		}
+		sharedDynamicBinary.exe = filepath.Join(sharedDynamicBinary.dir, "hello.exe")
+		out, err := exec.Command("go", "build", "-o", sharedDynamicBinary.exe, src).CombinedOutput()
+		if err != nil {
+			sharedDynamicBinary.err = fmt.Errorf("动态二进制构建失败（go 工具链前提）: %w\n%s", err, out)
+		}
+	})
+	if sharedDynamicBinary.err != nil {
+		t.Fatal(sharedDynamicBinary.err)
+	}
+	return sharedDynamicBinary.exe
+}
+
+func cleanupDynamicBinary() {
+	if sharedDynamicBinary.dir != "" {
+		_ = os.RemoveAll(sharedDynamicBinary.dir)
+	}
 }
 
 // sidString AppContainer SID→字符串（icacls *SID 语法载体）。
@@ -96,7 +134,21 @@ func sidString(t *testing.T, sid *windows.SID) string {
 // icaclsGrant 授予/回收 ACE（prod 注记：收编 Go ACL API 后此载体退役——spike 期诚实标注）。
 func icaclsGrant(t *testing.T, sidStr, path, perm string, remove bool) {
 	t.Helper()
+	icaclsGrantMode(t, sidStr, path, perm, remove, false)
+}
+
+// icaclsGrantTree 仅用于已证明很小的专用目录；/T 的范围必须与授权证据一起记录。
+func icaclsGrantTree(t *testing.T, sidStr, path, perm string, remove bool) {
+	t.Helper()
+	icaclsGrantMode(t, sidStr, path, perm, remove, true)
+}
+
+func icaclsGrantMode(t *testing.T, sidStr, path, perm string, remove, recursive bool) {
+	t.Helper()
 	args := []string{path}
+	if recursive {
+		args = append(args, "/T")
+	}
 	if remove {
 		args = append(args, "/remove:g", "*"+sidStr)
 	} else {
@@ -106,7 +158,7 @@ func icaclsGrant(t *testing.T, sidStr, path, perm string, remove bool) {
 	if err != nil {
 		t.Fatalf("icacls %v: %v\n%s", args, err, out)
 	}
-	t.Logf("icacls %s %s → %s", path, map[bool]string{true: "remove", false: "grant " + perm}[remove], strings.TrimSpace(string(out)))
+	t.Logf("icacls %s %s recursive=%t → %s", path, map[bool]string{true: "remove", false: "grant " + perm}[remove], recursive, strings.TrimSpace(string(out)))
 }
 
 // TestAppContainer_DynamicBinary 顾问复审决定性测试——动态二进制/资源授予面四相

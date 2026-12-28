@@ -8,7 +8,9 @@ package prototype
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -79,4 +81,20 @@ func killAndWait(t *testing.T, pi *windows.ProcessInformation) {
 func readSpawnOut(path string) string {
 	data, _ := os.ReadFile(path)
 	return string(data)
+}
+
+// waitForFileContains 用真实就绪信号替代固定 sleep；超时上限与原等待相同，失败输出不吞掉。
+func waitForFileContains(t *testing.T, path, want string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		data, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(data), want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("wait for %q in %s timed out after %s; output=%q", want, path, timeout, string(data))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

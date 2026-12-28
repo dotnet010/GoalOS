@@ -379,7 +379,7 @@ func TestAppContainer_LoopbackForwarder(t *testing.T) {
 		pi = spawnInAppContainer(t, sid, `"`+fwd+`" 127.0.0.1:18750 `+pipeName, fwdOut)
 		defer killAndWait(t, pi)
 	}
-	time.Sleep(2 * time.Second) // 等监听+管道连接
+	waitForFileContains(t, fwdOut, "FWD-LISTENING", 2*time.Second) // 等监听就绪；管道连接由客户端触发
 
 	// AC 客户端直连回环转发口（SDK 默认直连形态——无感知被承接）
 	var code int
