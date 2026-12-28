@@ -411,17 +411,64 @@ func restartRequiredFields(current, candidate *Config) []string {
 	return fields
 }
 
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // unsupportedReloadFields 是当前没有热生效消费者的字段；不得误称重启即可生效。
 func unsupportedReloadFields(current, candidate *Config) []string {
-	fields := make([]string, 0, 3)
+	fields := make([]string, 0, 10)
+	if current.Daemon.IdleTimeout != candidate.Daemon.IdleTimeout {
+		fields = append(fields, "daemon.idle_timeout")
+	}
 	if current.LLM.ForcePublicZone != candidate.LLM.ForcePublicZone {
 		fields = append(fields, "llm.force_public_zone")
+	}
+	if current.LLM.Timeout != candidate.LLM.Timeout {
+		fields = append(fields, "llm.timeout")
+	}
+	if current.LLM.Temperature != candidate.LLM.Temperature {
+		fields = append(fields, "llm.temperature")
 	}
 	if current.Guard.ScanBudgetBytesPerSession != candidate.Guard.ScanBudgetBytesPerSession {
 		fields = append(fields, "guard.scan_budget_bytes_per_session")
 	}
 	if current.Persona != candidate.Persona {
 		fields = append(fields, "persona")
+	}
+	if current.Policy.TokenBudget != candidate.Policy.TokenBudget {
+		fields = append(fields, "policy.token_budget")
+	}
+	if current.Policy.TokenWarning != candidate.Policy.TokenWarning {
+		fields = append(fields, "policy.token_warning")
+	}
+	if current.Policy.AutoFixMax != candidate.Policy.AutoFixMax {
+		fields = append(fields, "policy.auto_fix_max")
+	}
+	if current.Policy.FlowDegradeThreshold != candidate.Policy.FlowDegradeThreshold {
+		fields = append(fields, "policy.flow_degrade_threshold")
+	}
+	if current.Policy.GoalAnchorInterval != candidate.Policy.GoalAnchorInterval {
+		fields = append(fields, "policy.goal_anchor_interval")
+	}
+	if current.Policy.RecoveryRetryMax != candidate.Policy.RecoveryRetryMax {
+		fields = append(fields, "policy.recovery_retry_max")
+	}
+	if len(current.MultiLLM.Providers) == len(candidate.MultiLLM.Providers) {
+		for i := range current.MultiLLM.Providers {
+			if !equalStringSlices(current.MultiLLM.Providers[i].AllowedFor, candidate.MultiLLM.Providers[i].AllowedFor) {
+				fields = append(fields, "multi_llm.providers.allowed_for")
+				break
+			}
+		}
 	}
 	return fields
 }
