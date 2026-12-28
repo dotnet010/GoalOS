@@ -25,7 +25,7 @@ func TestPipeIsoDuplex(t *testing.T) {
 
 	serverDone := make(chan string, 1)
 	go func() {
-		if err := windows.ConnectNamedPipe(hPipe, nil); err != nil {
+		if err := connectNamedPipeReady(hPipe); err != nil {
 			serverDone <- "connect-fail"
 			return
 		}
@@ -57,7 +57,7 @@ func TestPipeIsoDuplex(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(300 * time.Millisecond)
+	// ConnectNamedPipeReady 已处理客户端先连接，无需固定等待。
 	hClient, err := windows.CreateFile(pipePtr, windows.GENERIC_READ|windows.GENERIC_WRITE,
 		0, nil, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {

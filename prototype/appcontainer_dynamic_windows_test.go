@@ -7,12 +7,13 @@
 // 实机模型修正（ACLMap 测绘先行结论）：CreateProcess 语义=父进程 token 打开
 // image——执行面默认放行（无需授予）；读/写=运行期子进程 AC token 语义——默认拒绝。
 // 故断言形态（GoalOS 真实场景映射：shell.execute=运行时任意二进制+生成代码）：
-//  A. 未授予：动态二进制可执行（启动面）但读自身目录数据=拒（运行期面）——
-//     「执行≠读」分离，正是受限档所需形态；
-//  B. 授予（OI)(CI)(M)：工作区内读数据+写文件合法（WritableRoots 语义）；
-//  C. 授予后写工作区外（用户 home）仍被拒（授予不扩面）；
-//  D. 工具目录资源授予：未授予读数据=拒；授予 RX 后读通——
-//     「运行时动态资源授予」机制成立（python 族 DLL/数据读取场景映射）。
+//
+//	A. 未授予：动态二进制可执行（启动面）但读自身目录数据=拒（运行期面）——
+//	   「执行≠读」分离，正是受限档所需形态；
+//	B. 授予（OI)(CI)(M)：工作区内读数据+写文件合法（WritableRoots 语义）；
+//	C. 授予后写工作区外（用户 home）仍被拒（授予不扩面）；
+//	D. 工具目录资源授予：未授予读数据=拒；授予 RX 后读通——
+//	   「运行时动态资源授予」机制成立（python 族 DLL/数据读取场景映射）。
 //
 // 授予载体=icacls（spike 期——生产实现收编为 Go ACL API，同 agentbox acl.go 族）。
 package prototype
@@ -60,20 +61,94 @@ func main() {
 }
 `
 
-// buildBinary 测试期实时构建动态二进制（go 工具链在场=本测试前提）。
-func buildBinary(t *testing.T, dir, name, source string) string {
-	t.Helper()
+var sharedPrototypeBinaries struct {
+	dir      string
+	bySource map[string]string
+	err      error
+}
+
+func buildBinarySource(dir, name, source string) (string, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	src := filepath.Join(dir, name+".go")
 	if err := os.WriteFile(src, []byte(source), 0644); err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	exe := filepath.Join(dir, name+".exe")
 	out, err := exec.Command("go", "build", "-o", exe, src).CombinedOutput()
 	if err != nil {
-		t.Fatalf("动态二进制构建失败（go 工具链前提）: %v\n%s", err, out)
+		return "", fmt.Errorf("动态二进制构建失败（go 工具链前提）: %w\n%s", err, out)
+	}
+	return exe, nil
+}
+
+// preparePrototypeBinaries 在 TestMain 并行预构建测试所需的固定探针，避免逐测试串行 go build。
+func preparePrototypeBinaries() error {
+	sharedPrototypeBinaries.bySource = make(map[string]string)
+	sharedPrototypeBinaries.dir, sharedPrototypeBinaries.err = os.MkdirTemp("", "goalos-prototypes-")
+	if sharedPrototypeBinaries.err != nil {
+		return sharedPrototypeBinaries.err
+	}
+	sources := []struct {
+		name   string
+		source string
+	}{
+		{"hello", helloSource},
+		{"forwarder2", fwd2Source},
+		{"fwdclient2", fwdClient2Source},
+		{"forwarder", forwarderSource},
+		{"fwdclient", fwdClientSource},
+		{"sleeper", sleeperSource},
+		{"loopback", loopbackSource},
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	errCh := make(chan error, len(sources))
+	for _, item := range sources {
+		item := item
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			exe, err := buildBinarySource(filepath.Join(sharedPrototypeBinaries.dir, item.name), item.name, item.source)
+			if err != nil {
+				errCh <- fmt.Errorf("%s: %w", item.name, err)
+				return
+			}
+			mu.Lock()
+			sharedPrototypeBinaries.bySource[item.source] = exe
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			sharedPrototypeBinaries.err = err
+			return err
+		}
+	}
+	return nil
+}
+
+func cleanupPrototypeBinaries() {
+	if sharedPrototypeBinaries.dir != "" {
+		_ = os.RemoveAll(sharedPrototypeBinaries.dir)
+	}
+}
+
+// buildBinary 按源码选择 TestMain 预构建探针；未知源码保留原实时构建路径。
+func buildBinary(t *testing.T, dir, name, source string) string {
+	t.Helper()
+	if exe, ok := sharedPrototypeBinaries.bySource[source]; ok {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		return exe
+	}
+	exe, err := buildBinarySource(dir, name, source)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return exe
 }
@@ -91,6 +166,9 @@ func buildDynamicBinary(t *testing.T, dir, name string) string {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
+	}
+	if exe, ok := sharedPrototypeBinaries.bySource[helloSource]; ok {
+		return exe
 	}
 	sharedDynamicBinary.once.Do(func() {
 		sharedDynamicBinary.dir, sharedDynamicBinary.err = os.MkdirTemp("", "goalos-hello-")
@@ -236,8 +314,8 @@ func TestAppContainer_DynamicBinary(t *testing.T) {
 
 	// —— D. 工具目录资源授予：未授予读数据=拒；授予 RX=读通 ——
 	code, out = runInAppContainer(t, sid, `"`+toolExe+`" -readin "`+toolData+`"`, 30*time.Second)
-	if code == 0 {
-		t.Fatalf("D CRITICAL：未授予工具目录数据竟可读")
+	if code == 0 || !strings.Contains(out, "READ-DENIED") {
+		t.Fatalf("D CRITICAL：未授予工具目录数据未形成 READ-DENIED 反例: exit=%d %q", code, out)
 	}
 	t.Logf("D 未授予工具数据读=拒绝")
 	icaclsGrant(t, sidStr, toolDir, "(OI)(CI)(RX)", false)

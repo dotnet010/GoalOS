@@ -58,16 +58,16 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Run tests (sequential, no race)
-        run: CGO_ENABLED=0 go test -p 1 -count=1 -timeout 300s ./internal/...
+      - name: Run tests (no race)
+        run: CGO_ENABLED=0 go test -count=1 -timeout 300s ./internal/...
 
       - name: Run tests (race, full)  # v0.2.0 audit: 全量 race 覆盖
-        run: go test -p 1 -count=1 -timeout 300s -race ./...
+        run: go test -count=1 -timeout 300s -race ./...
 
       # R-1695-2（FD3 测试分层纳管）：平台专项特测车道（linux runner=unix socket
       # 物理面：真实 bind/sun_path 预算形态/0600 权限/并发连接隔离）。
       - name: Platform-lane tests (build tag platformtest)
-        run: go test -p 1 -count=1 -v -timeout 300s -tags platformtest ./internal/...
+        run: go test -count=1 -v -timeout 300s -tags platformtest ./internal/...
 
       # 信创构建标签车道（`-tags xinchuang` 的**测试面**）。此前 `-tags xinchuang`
       # 只有编译验证（make ci 的 build-xinchuang + 本文件 release 作业第 6 目标），
@@ -85,7 +85,7 @@ jobs:
       # 为编译错误（platformBackend 重声明）；windows 面不适用，windows-daily.yml
       # 保持纯净、不接信创标签。
       - name: Xinchuang-lane tests (build tag xinchuang)
-        run: go test -p 1 -count=1 -v -timeout 300s -tags xinchuang ./internal/...
+        run: go test -count=1 -v -timeout 300s -tags xinchuang ./internal/...
 
       - name: L6 Release Readiness (v0.1.1)
         run: go test -v -run TestReleaseReadiness ./internal/releasecheck/

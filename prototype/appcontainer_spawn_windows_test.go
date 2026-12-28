@@ -6,6 +6,7 @@
 package prototype
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,6 +82,31 @@ func killAndWait(t *testing.T, pi *windows.ProcessInformation) {
 func readSpawnOut(path string) string {
 	data, _ := os.ReadFile(path)
 	return string(data)
+}
+
+// connectNamedPipeReady 按 Win32 语义处理客户端先连接：ERROR_PIPE_CONNECTED 是成功态而非失败。
+func connectNamedPipeReady(handle windows.Handle) error {
+	err := windows.ConnectNamedPipe(handle, nil)
+	if err == windows.ERROR_PIPE_CONNECTED {
+		return nil
+	}
+	return err
+}
+
+func TestConnectNamedPipeReady_RejectsInvalidHandle(t *testing.T) {
+	if err := connectNamedPipeReady(windows.Handle(^uintptr(0))); err == nil {
+		t.Fatal("invalid named-pipe handle must remain an error")
+	}
+}
+
+func freeTCPAddr(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate free TCP address: %v", err)
+	}
+	defer listener.Close()
+	return listener.Addr().String()
 }
 
 // waitForFileContains 用真实就绪信号替代固定 sleep；超时上限与原等待相同，失败输出不吞掉。

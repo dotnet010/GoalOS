@@ -3,14 +3,14 @@
 // appcontainer_fix_windows_test.go——顾问复审隐藏问题(1)(2)的修复机制机器裁决
 // （2026-08-31）：
 //
-//  (1)稳定 capability SID 共享授予：工具链只读授权不随 session——授予一次稳定
-//    SID 长期有效；session 容器通过 SECURITY_CAPABILITIES.Capabilities[] 携带
-//    该稳定 SID=被授予面生效。裁决：能力 SID 是否真的被 AC token 访问检查承认
-//    （连带对照：无能力 SID 时同路径=拒——授予是因不是巧合）。
+//	(1)稳定 capability SID 共享授予：工具链只读授权不随 session——授予一次稳定
+//	  SID 长期有效；session 容器通过 SECURITY_CAPABILITIES.Capabilities[] 携带
+//	  该稳定 SID=被授予面生效。裁决：能力 SID 是否真的被 AC token 访问检查承认
+//	  （连带对照：无能力 SID 时同路径=拒——授予是因不是巧合）。
 //
-//  (2)沙箱内回环转发链：AC 内监听器（S1/S2 已证同 AC loopback 通）→ 命名管道
-//    （FD3 已证 AC 可连宿主管道）→ 宿主中继 → 宿主服务——Ollama 场景的透明
-//    承接形态全链实证（消灭「直连静默丢包=秒级超时」延迟坑——隐藏问题(2)）。
+//	(2)沙箱内回环转发链：AC 内监听器（S1/S2 已证同 AC loopback 通）→ 命名管道
+//	  （FD3 已证 AC 可连宿主管道）→ 宿主中继 → 宿主服务——Ollama 场景的透明
+//	  承接形态全链实证（消灭「直连静默丢包=秒级超时」延迟坑——隐藏问题(2)）。
 package prototype
 
 import (
@@ -124,8 +124,8 @@ func TestAppContainer_SharedCapabilityGrant(t *testing.T) {
 
 	// —— 对照组：无能力 SID → 读工具数据=拒（授予是因不是巧合）——
 	code, out := runInAppContainer(t, sidA, `"`+toolExe+`" -readin "`+toolData+`"`, 30*time.Second)
-	if code == 0 {
-		t.Fatalf("对照组 CRITICAL：无能力 SID 竟可读——授予非因，测试设计失效")
+	if code == 0 || !strings.Contains(out, "READ-DENIED") {
+		t.Fatalf("对照组 CRITICAL：无能力 SID 未形成 READ-DENIED 反例——授予非因，测试设计失效: exit=%d %q", code, out)
 	}
 	t.Logf("对照组：无能力 SID 读工具数据=拒（授予是因——变量隔离成立）")
 
@@ -323,7 +323,7 @@ func TestAppContainer_LoopbackForwarder(t *testing.T) {
 	})
 	go func() {
 		// 阻塞等 AC 转发器连接，然后与 echo 服务双向中继
-		if err := windows.ConnectNamedPipe(hPipe, nil); err != nil {
+		if err := connectNamedPipeReady(hPipe); err != nil {
 			t.Logf("relay: ConnectNamedPipe 失败: %v", err)
 			return
 		}

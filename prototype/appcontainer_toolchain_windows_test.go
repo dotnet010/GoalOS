@@ -12,6 +12,7 @@
 package prototype
 
 import (
+	"encoding/json"
 	"net"
 	"os"
 	"os/exec"
@@ -100,18 +101,68 @@ func main() {
 }
 `
 
-// stagePythonRuntime 只复制本测试真实启动/import 所需文件，避免对含大量第三方包的安装根授予/回收 ACE。
-// 文件集合来自同命令 python -v 的实际导入证据；A1 未授予反例与 A2 授予用例仍运行同一真实解释器。
+const pythonRuntimeProbeScript = `import sys,sysconfig,json,os,locale,platform,encodings.utf_8_sig
+home=os.path.dirname(sys.executable)
+version=sysconfig.get_config_var("VERSION")
+files=[os.path.basename(sys.executable)]
+if version:
+    files.append("python"+version+".dll")
+files += [name for name in ("python3.dll","vcruntime140.dll","vcruntime140_1.dll") if os.path.exists(os.path.join(home,name))]
+files.append("Lib/os.py")
+for name,module in sorted(sys.modules.items()):
+    source=getattr(module,"__file__",None)
+    if (name=="encodings" or name.startswith("encodings.")) and source:
+        files.append(os.path.relpath(source,home).replace(os.sep,"/"))
+files=list(dict.fromkeys(files))
+missing=[name for name in files if not os.path.isfile(os.path.join(home,name.replace("/",os.sep)))]
+unsupported=""
+if platform.python_implementation() != "CPython":
+    unsupported="only CPython is supported, got "+platform.python_implementation()
+elif home != sys.base_prefix:
+    unsupported="virtual/custom Python home layouts are not supported: "+home
+print(json.dumps({"version":list(sys.version_info[:2]),"files":files,"missing":missing,"unsupported":unsupported},ensure_ascii=False))`
+
+type pythonRuntimeProbe struct {
+	Version     []int    `json:"version"`
+	Files       []string `json:"files"`
+	Missing     []string `json:"missing"`
+	Unsupported string   `json:"unsupported"`
+}
+
+func unsupportedPythonRuntime(t *testing.T, reason string) {
+	t.Helper()
+	if os.Getenv("CI") == "true" {
+		t.Fatalf("unsupported Python runtime: %s", reason)
+	}
+	t.Skipf("unsupported Python runtime: %s", reason)
+}
+
+// stagePythonRuntime 从实际解释器的版本、home 和已加载编码模块生成最小文件清单。
+// 不支持的布局本地显式 SKIP（不计 PASS）；CI 直接失败，防止无真实探针却显示成功。
 func stagePythonRuntime(t *testing.T, installedExe string) (stagedExe, stagedRoot string, fileCount int) {
 	t.Helper()
-	required := []string{
-		"python.exe", "python3.dll", "python312.dll", "vcruntime140.dll", "vcruntime140_1.dll",
-		"Lib/os.py", // Windows Python home 探测锚点；即使 os 为 frozen module 也必须有源文件。
-		"Lib/encodings/__init__.py", "Lib/encodings/aliases.py", "Lib/encodings/utf_8.py",
-		"Lib/encodings/gbk.py", "Lib/encodings/utf_8_sig.py",
+	output, err := exec.Command(installedExe, "-c", pythonRuntimeProbeScript).CombinedOutput()
+	if err != nil {
+		unsupportedPythonRuntime(t, "interpreter probe failed: "+err.Error()+": "+strings.TrimSpace(string(output)))
+	}
+	var probe pythonRuntimeProbe
+	if err := json.Unmarshal(output, &probe); err != nil {
+		unsupportedPythonRuntime(t, "invalid interpreter probe JSON: "+err.Error())
+	}
+	if probe.Unsupported != "" {
+		unsupportedPythonRuntime(t, probe.Unsupported)
+	}
+	if len(probe.Missing) > 0 {
+		unsupportedPythonRuntime(t, "required files missing: "+strings.Join(probe.Missing, ", "))
+	}
+	if len(probe.Files) == 0 {
+		unsupportedPythonRuntime(t, "interpreter returned an empty runtime file list")
 	}
 	stagedRoot = filepath.Join(t.TempDir(), "python-runtime")
-	for _, name := range required {
+	for _, name := range probe.Files {
+		if filepath.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, `..\`) {
+			t.Fatalf("unsafe interpreter-provided runtime path %q", name)
+		}
 		source := filepath.Join(filepath.Dir(installedExe), filepath.FromSlash(name))
 		target := filepath.Join(stagedRoot, filepath.FromSlash(name))
 		data, err := os.ReadFile(source)
@@ -125,7 +176,8 @@ func stagePythonRuntime(t *testing.T, installedExe string) (stagedExe, stagedRoo
 			t.Fatalf("write staged Python runtime file %s: %v", name, err)
 		}
 	}
-	return filepath.Join(stagedRoot, "python.exe"), stagedRoot, len(required)
+	t.Logf("Python probe version=%v files=%d", probe.Version, len(probe.Files))
+	return filepath.Join(stagedRoot, "python.exe"), stagedRoot, len(probe.Files)
 }
 
 // TestAppContainer_DependencyLoad 疑虑(1)裁决——真实解释器依赖加载面。
@@ -140,7 +192,7 @@ func TestAppContainer_DependencyLoad(t *testing.T) {
 	pythonExe, pyErr := exec.LookPath("python")
 	nodeExe, ndErr := exec.LookPath("node")
 	if pyErr != nil {
-		t.Skip("python 不在 PATH——跳过 python 靶")
+		unsupportedPythonRuntime(t, "python executable not found: "+pyErr.Error())
 	}
 	pythonExe, pyRoot, runtimeFiles := stagePythonRuntime(t, pythonExe)
 	t.Logf("靶标: staged-python=%s runtime-files=%d node=%v", pythonExe, runtimeFiles, nodeExe)
@@ -215,7 +267,12 @@ func TestAppContainer_Loopback(t *testing.T) {
 		t.Fatalf("宿主监听失败: %v", err)
 	}
 	defer hostLn.Close()
-	go func() { c, _ := hostLn.Accept(); if c != nil { c.Close() } }()
+	go func() {
+		c, _ := hostLn.Accept()
+		if c != nil {
+			c.Close()
+		}
+	}()
 	code, out = runInAppContainer(t, sid, `"`+probe+`" dial 127.0.0.1:18732`, 30*time.Second)
 	s3 := "拒"
 	if strings.Contains(out, "DIAL-OK") {

@@ -2,14 +2,14 @@
 
 // appcontainer_fix2_windows_test.go——顾问第五轮两条的机器裁决（2026-08-31）：
 //
-//  (1)具名能力粒度：「GoalOS-Sandbox-RX 一笼统能力管所有工具链」违背 D-1
-//    按 Action 编译能力集原则——修正为每工具链一具名能力、session 按声明
-//    携带。裁决：携带 cap-node 的 session 读 python 授予目录必须=拒
-//    （选择性成立），携带对应能力=通。
+//	(1)具名能力粒度：「GoalOS-Sandbox-RX 一笼统能力管所有工具链」违背 D-1
+//	  按 Action 编译能力集原则——修正为每工具链一具名能力、session 按声明
+//	  携带。裁决：携带 cap-node 的 session 读 python 授予目录必须=拒
+//	  （选择性成立），携带对应能力=通。
 //
-//  (2)双单向管道并发转发（R-1662 根治——替代「一根双向管道两端阻塞读写」
-//    的经典死锁形态）：请求/响应各走独立管道句柄，两客户端并发×双向
-//    全链——生产并发形态的正面实证（不拿顺序单请求冒充并发）。
+//	(2)双单向管道并发转发（R-1662 根治——替代「一根双向管道两端阻塞读写」
+//	  的经典死锁形态）：请求/响应各走独立管道句柄，两客户端并发×双向
+//	  全链——生产并发形态的正面实证（不拿顺序单请求冒充并发）。
 package prototype
 
 import (
@@ -61,8 +61,8 @@ func TestAppContainer_CapabilityGranularity(t *testing.T) {
 	}
 	t.Logf("S1 携带 cap-node 读 node=通")
 	code, out = runInAppContainerCaps(t, sidA, capsNode, `"`+pyExe+`" -readin "`+pyData+`"`, pyDir, 30*time.Second)
-	if code == 0 {
-		t.Fatalf("S1 CRITICAL：只声明 node 的 session 竟可读 python 工具链——能力粒度失守")
+	if code == 0 || !strings.Contains(out, "READ-DENIED") {
+		t.Fatalf("S1 CRITICAL：只声明 node 的 session 读 python 未形成 READ-DENIED 反例——能力粒度失守: exit=%d %q", code, out)
 	}
 	t.Logf("S1 携带 cap-node 读 python=拒（选择性成立——D-1 按声明编译能力集落地）")
 
@@ -212,11 +212,11 @@ func hostPipePair(t *testing.T, base string, idx int, backendAddr string) {
 	})
 
 	go func() {
-		if err := windows.ConnectNamedPipe(reqH, nil); err != nil {
+		if err := connectNamedPipeReady(reqH); err != nil {
 			t.Logf("relay%d: Req connect: %v", idx, err)
 			return
 		}
-		if err := windows.ConnectNamedPipe(respH, nil); err != nil {
+		if err := connectNamedPipeReady(respH); err != nil {
 			t.Logf("relay%d: Resp connect: %v", idx, err)
 			return
 		}
@@ -269,8 +269,9 @@ func TestAppContainer_DuplexPipeForwarder(t *testing.T) {
 	fwd := buildBinary(t, base, "forwarder2", fwd2Source)
 	client := buildBinary(t, base, "fwdclient2", fwdClient2Source)
 
-	// 宿主 echo（两连接并发）
-	echoLn, err := net.Listen("tcp", "127.0.0.1:18761")
+	// 宿主 echo（两连接并发）——系统分配端口，避免超时遗留监听器与固定端口碰撞。
+	forwarderAddr := freeTCPAddr(t)
+	echoLn, err := net.Listen("tcp", freeTCPAddr(t))
 	if err != nil {
 		t.Fatalf("echo 监听: %v", err)
 	}
@@ -287,12 +288,12 @@ func TestAppContainer_DuplexPipeForwarder(t *testing.T) {
 
 	// 两对管道（连接 0/1 各一对）
 	const pipeBase = "GoalOS-Fwd2-2026"
-	hostPipePair(t, pipeBase, 0, "127.0.0.1:18761")
-	hostPipePair(t, pipeBase, 1, "127.0.0.1:18761")
+	hostPipePair(t, pipeBase, 0, echoLn.Addr().String())
+	hostPipePair(t, pipeBase, 1, echoLn.Addr().String())
 
 	// AC 转发器
 	fwdOut := base + `\fwd2.out`
-	pi := spawnInAppContainer(t, sid, `"`+fwd+`" 127.0.0.1:18760 `+pipeBase, fwdOut)
+	pi := spawnInAppContainer(t, sid, `"`+fwd+`" `+forwarderAddr+` `+pipeBase, fwdOut)
 	defer killAndWait(t, pi)
 	time.Sleep(2 * time.Second)
 
@@ -305,7 +306,7 @@ func TestAppContainer_DuplexPipeForwarder(t *testing.T) {
 	results := make(chan result, 2)
 	for i, payload := range []string{"ping-ac-0", "ping-ac-1"} {
 		go func(i int, p string) {
-			code, out := runInAppContainer(t, sid, `"`+client+`" 127.0.0.1:18760 `+p, 30*time.Second)
+			code, out := runInAppContainer(t, sid, `"`+client+`" `+forwarderAddr+` `+p, 30*time.Second)
 			results <- result{i, out, code}
 		}(i, payload)
 	}

@@ -243,6 +243,19 @@ func loadYAML(path string, cfg *Config) error {
 	if fileCfg.Daemon.ShutdownTimeout != 0 {
 		cfg.Daemon.ShutdownTimeout = fileCfg.Daemon.ShutdownTimeout
 	}
+	if fileCfg.Daemon.SocketPath != "" {
+		cfg.Daemon.SocketPath = fileCfg.Daemon.SocketPath
+	}
+	// 启动期绑定/安全字段必须进入候选，随后由 reload 的需重启闸拒绝热改。
+	cfg.Daemon.TrustLAN = fileCfg.Daemon.TrustLAN
+	cfg.Daemon.TrustedWorkloads = append([]TrustedWorkloadEntry(nil), fileCfg.Daemon.TrustedWorkloads...)
+	cfg.LLM.ForcePublicZone = fileCfg.LLM.ForcePublicZone
+	if fileCfg.Guard.ScanBudgetBytesPerSession != 0 {
+		cfg.Guard.ScanBudgetBytesPerSession = fileCfg.Guard.ScanBudgetBytesPerSession
+	}
+	if fileCfg.Secrets.KeyPath != "" {
+		cfg.Secrets.KeyPath = fileCfg.Secrets.KeyPath
+	}
 	if fileCfg.LLM.Provider != "" {
 		cfg.LLM.Provider = fileCfg.LLM.Provider
 	}
@@ -364,6 +377,49 @@ func (cfg *Config) commitUnlocked(candidate *Config) {
 	cfg.Persona = candidate.Persona
 }
 
+func equalTrustedWorkloads(a, b []TrustedWorkloadEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// restartRequiredFields 列出只能由进程重启安全生效的字段。
+// 启动期绑定/安全字段不得只改配置快照就返回成功。
+func restartRequiredFields(current, candidate *Config) []string {
+	fields := make([]string, 0, 8)
+	if current.Daemon.Port != candidate.Daemon.Port {
+		fields = append(fields, "daemon.port")
+	}
+	if current.Daemon.SocketPath != candidate.Daemon.SocketPath {
+		fields = append(fields, "daemon.socket_path")
+	}
+	if current.Daemon.TrustLAN != candidate.Daemon.TrustLAN {
+		fields = append(fields, "daemon.trust_lan")
+	}
+	if !equalTrustedWorkloads(current.Daemon.TrustedWorkloads, candidate.Daemon.TrustedWorkloads) {
+		fields = append(fields, "daemon.trusted_workloads")
+	}
+	if current.LLM.ForcePublicZone != candidate.LLM.ForcePublicZone {
+		fields = append(fields, "llm.force_public_zone")
+	}
+	if current.Guard.ScanBudgetBytesPerSession != candidate.Guard.ScanBudgetBytesPerSession {
+		fields = append(fields, "guard.scan_budget_bytes_per_session")
+	}
+	if current.Secrets.KeyPath != candidate.Secrets.KeyPath {
+		fields = append(fields, "secrets.key_path")
+	}
+	if current.Persona != candidate.Persona {
+		fields = append(fields, "persona")
+	}
+	return fields
+}
+
 // Reload 热加载配置——候选先解析/校验，成功后才提交；失败不得污染 live config。
 func (cfg *Config) Reload(path string) error {
 	if path == "" {
@@ -389,10 +445,12 @@ func (cfg *Config) Reload(path string) error {
 	}
 
 	cfg.mu.Lock()
-	// 监听端口由当前 socket 生命周期持有；验证通过后才保留当前绑定值。
-	candidate.Daemon.Port = cfg.Daemon.Port
+	defer cfg.mu.Unlock()
+	restartFields := restartRequiredFields(cfg, candidate)
+	if len(restartFields) > 0 {
+		return fmt.Errorf("config: reload 需重启才生效字段: %s", strings.Join(restartFields, ", "))
+	}
 	cfg.commitUnlocked(candidate)
-	cfg.mu.Unlock()
 	return nil
 }
 

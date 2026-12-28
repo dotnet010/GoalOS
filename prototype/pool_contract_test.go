@@ -17,9 +17,8 @@ import (
 // ─── 夹具 Snapshottable Provider（R-1556——测试内夹具非生产 Provider）───
 
 type fixtureSnapHandle struct {
-	id            string
-	restoredFrom  []string // RestoreFrom 调用记录（快照 ID 序列——恢复路径证据）
-	residueAccess []string // 恢复后对残留缓冲区的读取记录（跨会话泄漏探针）
+	id           string
+	restoredFrom []string // RestoreFrom 调用记录（快照 ID 序列——恢复路径证据）
 }
 
 func (h *fixtureSnapHandle) ID() string                     { return h.id }
@@ -129,6 +128,11 @@ func TestRuntime_WarmPool_CrossSessionResidue(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 会话 B 恢复同一句柄——追踪恢复后残留面
+	pool.pool[0].residue = []byte("session-A-secret")
+	residue := pool.pool[0].residue
+	if len(residue) == 0 {
+		t.Fatal("TC-RT-040c：残留反例为空，无法证明清零")
+	}
 	hB, trace, err := pool.Acquire(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -137,9 +141,12 @@ func TestRuntime_WarmPool_CrossSessionResidue(t *testing.T) {
 		t.Fatal("TC-RT-040c：跨会话恢复必须清零在先")
 	}
 	// 同一底层句柄恢复（热池语义）——残留缓冲区已在恢复前清零（机制证据=ZeroizeCalled 时序）
+	for i, value := range residue {
+		if value != 0 {
+			t.Fatalf("TC-RT-040c：残留字节 %d 未清零: 0x%02x", i, value)
+		}
+	}
 	if hB.(*fixtureSnapHandle).id != "session-A" {
 		t.Fatal("热池恢复应=同句柄快照恢复（session-A 的快照）")
 	}
-	_ = trace
-	_ = hA
 }

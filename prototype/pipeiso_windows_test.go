@@ -6,7 +6,6 @@ package prototype
 
 import (
 	"testing"
-	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -24,7 +23,7 @@ func TestPipeIso(t *testing.T) {
 	defer windows.CloseHandle(hPipe)
 
 	go func() {
-		if err := windows.ConnectNamedPipe(hPipe, nil); err != nil {
+		if err := connectNamedPipeReady(hPipe); err != nil {
 			t.Logf("server: ConnectNamedPipe: %v", err)
 			return
 		}
@@ -44,7 +43,7 @@ func TestPipeIso(t *testing.T) {
 		t.Logf("server: echoed %d bytes", w)
 	}()
 
-	time.Sleep(500 * time.Millisecond) // 等 server 进入 ConnectNamedPipe
+	// ConnectNamedPipeReady 已处理客户端先连接，无需固定等待。
 	hClient, err := windows.CreateFile(pipePtr, windows.GENERIC_READ|windows.GENERIC_WRITE,
 		0, nil, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {

@@ -197,7 +197,13 @@ func TestMain(m *testing.M) {
 		_ = os.WriteFile(os.Args[4], []byte(result), 0600)
 		os.Exit(0)
 	}
+	if err := preparePrototypeBinaries(); err != nil {
+		cleanupPrototypeBinaries()
+		fmt.Fprintf(os.Stderr, "prepare prototype binaries: %v\n", err)
+		os.Exit(1)
+	}
 	code := m.Run()
+	cleanupPrototypeBinaries()
 	cleanupDynamicBinary()
 	os.Exit(code)
 }

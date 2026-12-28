@@ -56,7 +56,7 @@ func TestConfigReload_RestartEquivalentCombinations(t *testing.T) {
 	clearReloadTestEnvironment(t)
 	enabledProviders := "daemon:\n  autonomy_level: autonomous\npersona: warm\npolicy:\n  approval_timeout: 301\n  token_ttl: 901\n" +
 		"multi_llm:\n  enabled: true\n  providers:\n    - name: p0\n      model: m0\n      tools: true\n    - name: p1\n      model: m1\n      tools: true\n"
-	disabledProvidersWithRemovedKeys := "daemon:\n  autonomy_level: approve\npolicy:\n  approval_timeout: 302\n" +
+	disabledProvidersWithRemovedKeys := "daemon:\n  autonomy_level: approve\npersona: warm\npolicy:\n  approval_timeout: 302\n" +
 		"multi_llm:\n  enabled: false\n  providers:\n    - name: p0\n      model: m0\n      tools: true\n    - name: p1\n      model: m1\n      tools: true\n"
 	tests := []struct {
 		name          string

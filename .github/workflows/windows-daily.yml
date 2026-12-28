@@ -71,3 +71,10 @@ jobs:
       # verbose 出数=每次运行留完整探针证据链（ERRNO 数字族）。
       - name: WinAC smoke（R-1654——AppContainer 机制 CI 实证：契约五面+TC-RT-001a 生产基座旁路）
         run: go test -count=1 -v -timeout 180s -run "TestWinACProvider|TestRuntime_Bypass_SyscallDenied_Windows" ./internal/runtime/
+
+      # H3：真实 Python 依赖加载探针必须实际执行；CI 中不支持/缺失 Python 直接失败，
+      # 不允许用本地 SKIP 伪装通过。60s 上限与本机 prototype 车道一致。
+      - name: Prototype dependency load（真实 Python——禁止 SKIP 冒充通过）
+        env:
+          CI: "true"
+        run: go test -p 1 -count=1 -v -timeout 60s -tags prototype -run '^TestAppContainer_DependencyLoad$' ./prototype/
