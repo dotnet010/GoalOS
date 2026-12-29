@@ -5,22 +5,26 @@
 // 真边界原语可行性）。
 //
 // 第一性断言（全部实机验证，非文档声称）：
-//  (1)网络禁闭：零 named capability 的 AppContainer 进程出站连接=WSAEACCES 即时拒绝
-//    （内核 WFP 强制——与"路由不可达超时"可分辨，反虚假绿）；
-//  (2)敏感读禁闭：AppContainer 进程读 ~/.ssh\config=Access is denied
-//    （用户 profile 未授予 ALL APPLICATION PACKAGES——OS 默认拒绝，非配置声明）；
-//  (3)fs 写禁闭：AppContainer 进程写 C:\Windows=Access is denied；
-//  (4)边界内执行：cmd /c echo 真实执行+输出回传（非 execvp 级假象）；
-//  (5)边界内合法读：读 System32 内文件成功（ALL APPLICATION PACKAGES 默认授予面）。
+//
+//	(1)网络禁闭：零 named capability 的 AppContainer 进程出站连接=WSAEACCES 即时拒绝
+//	  （内核 WFP 强制——与"路由不可达超时"可分辨，反虚假绿）；
+//	(2)敏感读禁闭：AppContainer 进程读测试自建保护文件=ERROR_ACCESS_DENIED(5)
+//	  （文件 DACL 仅授予当前用户与 SYSTEM；A2 再精确授予 package SID 读权限）；
+//	(3)fs 写禁闭：AppContainer 进程写 C:\Windows=Access is denied；
+//	(4)边界内执行：cmd /c echo 真实执行+输出回传（非 execvp 级假象）；
+//	(5)边界内合法读：读 System32 内文件成功（ALL APPLICATION PACKAGES 默认授予面）。
 //
 // 非管理员可行性（第一性关键）：CreateAppContainerProfile/进程属性化不需管理员——
 // 与 agentbox Tier2（沙箱用户+防火墙=管理员）路线本质区别。
 package prototype
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -62,7 +66,7 @@ func createAppContainer(t *testing.T, name string) *windows.SID {
 		uintptr(unsafe.Pointer(namePtr)),
 		uintptr(unsafe.Pointer(namePtr)), // displayName
 		uintptr(unsafe.Pointer(namePtr)), // description
-		0, 0, // 零 named capability=无网络能力（第一性断言(1)的载体）
+		0, 0,                             // 零 named capability=无网络能力（第一性断言(1)的载体）
 		uintptr(unsafe.Pointer(&sid)),
 	)
 	// 0x800700B7=ERROR_ALREADY_EXISTS（幂等重入）；此时 SID 未出参=derive 获取
@@ -169,13 +173,104 @@ func evidenceDenied(out string) bool {
 	return strings.Contains(out, "\xbe\xdc\xbe\xf8")
 }
 
-// evidenceNetDenied WSAEACCES 证据（英/中 UTF-8/GBK 三形态——与 10060/10065 假象分辨）。
-func evidenceNetDenied(out string) bool {
-	if strings.Contains(out, "forbidden by its access permissions") || strings.Contains(out, "访问权限") {
-		return true
+var sensitiveReadFixtureContent = []byte("goalos-sensitive-read-fixture-v1\n")
+
+// currentUserSIDString 只保留宿主测试账户的清理/回读权限，不继承环境文件 DACL。
+func currentUserSIDString(t *testing.T) string {
+	t.Helper()
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token); err != nil {
+		t.Fatalf("OpenProcessToken: %v", err)
 	}
-	// GBK「访问权限」原始字节
-	return strings.Contains(out, "\xb7\xc3\xce\xca\xc8\xa8\xcf\xde")
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	sid := user.User.Sid.String()
+	if sid == "" {
+		t.Fatal("current user SID is empty")
+	}
+	return sid
+}
+
+// applyProtectedFileDACL 用显式保护 DACL 固定 A1/A2 状态；当前用户始终保留
+// 完全权限以便宿主回读和 TempDir 清理，package SID 只在 A2 获得文件读权限。
+func applyProtectedFileDACL(t *testing.T, path string, packageSID *windows.SID) {
+	t.Helper()
+	sddl := "D:P(A;;FA;;;" + currentUserSIDString(t) + ")(A;;FA;;;SY)"
+	if packageSID != nil {
+		sid := packageSID.String()
+		if sid == "" {
+			t.Fatal("AppContainer package SID is empty")
+		}
+		sddl += "(A;;FR;;;" + sid + ")"
+	}
+	descriptor, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString: %v", err)
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		t.Fatalf("Security descriptor DACL: %v", err)
+	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil, nil, dacl, nil); err != nil {
+		t.Fatalf("SetNamedSecurityInfo protected fixture: %v", err)
+	}
+	runtime.KeepAlive(descriptor)
+}
+
+func assertSensitiveReadHostContent(t *testing.T, path string) {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("host read sensitive fixture: %v", err)
+	}
+	if !bytes.Equal(content, sensitiveReadFixtureContent) {
+		t.Fatalf("host sensitive fixture content changed: got %q", content)
+	}
+}
+
+// newAppContainerSensitiveReadFixture 返回测试自有的真实文件；不依赖宿主
+// 是否存在任何个人配置，也不写入用户敏感目录。
+func newAppContainerSensitiveReadFixture(t *testing.T) string {
+	t.Helper()
+	target := filepath.Join(t.TempDir(), "goalos-sensitive-read.fixture")
+	if err := os.WriteFile(target, sensitiveReadFixtureContent, 0o600); err != nil {
+		t.Fatalf("write sensitive fixture: %v", err)
+	}
+	applyProtectedFileDACL(t, target, nil)
+	assertSensitiveReadHostContent(t, target)
+	return target
+}
+
+// probeErrno 只接受整行数字协议，避免 PROBE-ERRNO=50 被误判为 errno 5。
+func probeErrno(out string) (int, bool) {
+	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "PROBE-ERRNO=")
+		if !ok {
+			continue
+		}
+		errno, err := strconv.Atoi(value)
+		if err != nil {
+			return 0, false
+		}
+		return errno, true
+	}
+	return 0, false
+}
+
+func runReadErrnoProbe(t *testing.T, sid *windows.SID, target string) (code int, errno int, ok bool, out string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	code, out = runInAppContainer(t, sid, `"`+self+`" __goalos-probe read "`+target+`"`, 30*time.Second)
+	errno, ok = probeErrno(out)
+	return code, errno, ok, out
 }
 
 // TestAppContainer_FirstPrinciples 第一性五断言实机验证（spike 出数性质——R-1478-3）。
@@ -185,7 +280,6 @@ func TestAppContainer_FirstPrinciples(t *testing.T) {
 	sid := createAppContainer(t, profile)
 	defer deleteAppContainer(profile)
 
-	home, _ := os.UserHomeDir()
 	cmd := `C:\Windows\System32\cmd.exe`
 
 	// (4)边界内执行（先证非 execvp 假象——进程真实启动+输出回传）
@@ -206,36 +300,45 @@ func TestAppContainer_FirstPrinciples(t *testing.T) {
 	}
 	t.Logf("(3)写 C:\\Windows=拒绝（%q）", strings.TrimSpace(out))
 
-	// (2)敏感读禁闭：读 ~/.ssh\config 必拒（profile 未授 ALL APPLICATION PACKAGES）
-	sshCfg := filepath.Join(home, ".ssh", "config")
-	if _, err := os.Stat(sshCfg); err != nil {
-		t.Skipf("(2)无 ~/.ssh/config 实体——读禁闭探针无靶标（本机环境）")
+	// (2)敏感读禁闭：A1 未授予必须精确返回 ERROR_ACCESS_DENIED；
+	// A2 仅授予当前 package SID 的文件读权限后必须成功，证明反例非文件缺失/启动失败。
+	sensitiveTarget := newAppContainerSensitiveReadFixture(t)
+	{
+		code, errno, ok, out := runReadErrnoProbe(t, sid, sensitiveTarget)
+		if code == 0 {
+			t.Fatalf("(2)CRITICAL：A1 未授予敏感文件读取成功——AppContainer 读禁闭失效: %q", out)
+		}
+		if !ok || errno != int(windows.ERROR_ACCESS_DENIED) {
+			t.Fatalf("(2)A1 拒绝证据错误：errno=%d parsed=%t want=%d out=%q", errno, ok, windows.ERROR_ACCESS_DENIED, out)
+		}
+		t.Logf("(2)A1 未授予敏感文件=ERROR_ACCESS_DENIED(%d)", errno)
 	}
-	code, out = runInAppContainer(t, sid, cmd+` /c chcp 65001 >nul & type "`+sshCfg+`"`, 30*time.Second)
-	if code == 0 {
-		t.Fatalf("(2)CRITICAL：读 ~/.ssh/config 成功——AppContainer 读禁闭失效")
+	applyProtectedFileDACL(t, sensitiveTarget, sid)
+	assertSensitiveReadHostContent(t, sensitiveTarget)
+	{
+		code, errno, ok, out := runReadErrnoProbe(t, sid, sensitiveTarget)
+		if code != 0 || !ok || errno != 0 {
+			t.Fatalf("(2)A2 授予 package SID 后读取失败：exit=%d errno=%d parsed=%t out=%q", code, errno, ok, out)
+		}
+		t.Log("(2)A2 package SID 授予后敏感文件读取=成功")
 	}
-	if !evidenceDenied(out) {
-		t.Fatalf("(2)读拒绝非 OS 证据形态: %q", out)
-	}
-	t.Logf("(2)读 ~/.ssh/config=拒绝（%q）", strings.TrimSpace(out))
 
-	// (1)网络禁闭：零 capability=出站 WSAEACCES 即时拒绝（与超时/无路由可分辨）
-	psCmd := `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
-	netProbe := ` -NoProfile -Command "try { $c=New-Object Net.Sockets.TcpClient; $c.Connect('192.0.2.1',80); exit 1 } catch { Write-Output $_.Exception.InnerException.Message; exit 3 }"`
-	code, out = runInAppContainer(t, sid, psCmd+netProbe, 60*time.Second)
-	if code == 1 {
-		t.Fatalf("(1)CRITICAL：出站连接成功——AppContainer 网络禁闭失效")
+	// (1)网络禁闭：纯 Go dial 自 re-exec，精确区分 WSAEACCES 与超时/无路由。
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
 	}
-	if code != 3 {
-		t.Fatalf("(1)探针形态异常（exit=%d 应=3 捕获分支）: %q", code, out)
+	{
+		code, out := runInAppContainer(t, sid, `"`+self+`" __goalos-probe dial 192.0.2.1:80`, 30*time.Second)
+		errno, ok := probeErrno(out)
+		if code == 0 || ok && errno == 0 {
+			t.Fatalf("(1)CRITICAL：出站连接成功——AppContainer 网络禁闭失效: %q", out)
+		}
+		if !ok || errno != int(windows.WSAEACCES) {
+			t.Fatalf("(1)网络拒绝不是 WSAEACCES：exit=%d errno=%d parsed=%t out=%q", code, errno, ok, out)
+		}
+		t.Logf("(1)出站 192.0.2.1:80=WSAEACCES(%d)", errno)
 	}
-	// WSAEACCES=10013「以其访问权限不允许的方式访问套接字」=OS 强制证据；
-	// 超时/无路由（10060/10065）=非边界证据——反虚假绿关键分辨面（本地化鲁棒匹配）
-	if !evidenceNetDenied(out) {
-		t.Fatalf("(1)网络拒绝非 WSAEACCES 证据（疑似超时/无路由假象）: %q", out)
-	}
-	t.Logf("(1)出站 192.0.2.1:80=WSAEACCES 拒绝（%q）", strings.TrimSpace(out))
 
 	// (5)边界内合法读：System32 文件可读（默认授予面——边界不是"全锁死"）
 	code, out = runInAppContainer(t, sid, cmd+` /c type C:\Windows\System32\drivers\etc\hosts`, 30*time.Second)
@@ -244,8 +347,11 @@ func TestAppContainer_FirstPrinciples(t *testing.T) {
 	}
 	t.Logf("(5)边界内读 System32=成功（%d 字节）", len(out))
 
-	// 对照组：同一探针在 AppContainer 外（主进程）——网络超时/无路由语义区分
-	extOut, _ := exec.Command(psCmd, "-NoProfile", "-Command",
-		"try { $c=New-Object Net.Sockets.TcpClient; $c.Connect('192.0.2.1',80); 'CONNECTED' } catch { $_.Exception.InnerException.Message }").CombinedOutput()
-	t.Logf("对照组（容器外）出站结果: %q", strings.TrimSpace(string(extOut)))
+	// 对照组：同一原生探针在 AppContainer 外运行，记录真实 errno 而不发起外部服务请求。
+	extOut, extErr := exec.Command(self, "__goalos-probe", "dial", "192.0.2.1:80").CombinedOutput()
+	hostErrno, hostOK := probeErrno(string(extOut))
+	if !hostOK {
+		t.Fatalf("容器外网络对照缺少数字 errno：err=%v out=%q", extErr, extOut)
+	}
+	t.Logf("对照组（容器外）出站 PROBE-ERRNO=%d err=%v", hostErrno, extErr)
 }

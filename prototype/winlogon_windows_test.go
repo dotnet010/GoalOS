@@ -25,6 +25,7 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
+	"github.com/goalos/goalos/internal/runtime/probe"
 	"golang.org/x/sys/windows"
 )
 
@@ -176,6 +177,9 @@ func TestWinLogonZeroPrivilege(t *testing.T) {
 
 // TestMain 拦截子进程模式（re-exec 自身——零外部二进制依赖，R-1666 同构）。
 func TestMain(m *testing.M) {
+	if len(os.Args) >= 2 && os.Args[1] == "__goalos-probe" {
+		os.Exit(probe.Main(os.Args[2:]))
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "--child-mode" {
 		childMain()
 		return // childMain 不返回

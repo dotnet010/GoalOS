@@ -3,7 +3,7 @@
 // appcontainer_aclmap_windows_test.go——default-deny 边界测绘（2026-08-31，顾问复审
 // 决定性测试的意外副产品）：A 相「未授予不可执行」被实机推翻——Temp 内任意二进制
 // 在 AppContainer 下未授予即可执行。模型与现实不符，测绘真实拒绝面：
-// 读/执行/写 × Temp/home/Desktop/System32/ssh 全矩阵，逐格实证，不许理论。
+// 读/执行/写 × Temp/home/Desktop/System32/自建敏感文件 全矩阵，逐格实证，不许理论。
 package prototype
 
 import (
@@ -30,10 +30,10 @@ func TestAppContainer_ACLMap(t *testing.T) {
 
 	// 靶标实体（真实文件——拒绝与「文件不存在」可分辨）
 	targets := map[string]string{
-		"temp-file":   filepath.Join(tmp, "goalos-acmap.txt"),
-		"home-file":   filepath.Join(home, "goalos-acmap.txt"),
-		"ssh-config":  filepath.Join(home, ".ssh", "config"),
-		"sys32-hosts": `C:\Windows\System32\drivers\etc\hosts`,
+		"temp-file":         filepath.Join(tmp, "goalos-acmap.txt"),
+		"home-file":         filepath.Join(home, "goalos-acmap.txt"),
+		"sensitive-fixture": newAppContainerSensitiveReadFixture(t),
+		"sys32-hosts":       `C:\Windows\System32\drivers\etc\hosts`,
 	}
 	for _, k := range []string{"temp-file", "home-file"} {
 		if err := os.WriteFile(targets[k], []byte("probe"), 0644); err != nil {
@@ -44,7 +44,15 @@ func TestAppContainer_ACLMap(t *testing.T) {
 
 	// 读矩阵（「拒」格必须带 OS 拒绝证据文本——exit code/成功缺席≠拒绝证据，
 	// 复审隐藏问题(2)复查：sys32-cmd 单格补丁→全格同口径系统化）
-	for _, k := range []string{"temp-file", "home-file", "ssh-config", "sys32-hosts"} {
+	for _, k := range []string{"temp-file", "home-file", "sensitive-fixture", "sys32-hosts"} {
+		if k == "sensitive-fixture" {
+			code, errno, ok, out := runReadErrnoProbe(t, sid, targets[k])
+			if code == 0 || !ok || errno != int(windows.ERROR_ACCESS_DENIED) {
+				t.Fatalf("读 %s=未精确拒绝：exit=%d errno=%d parsed=%t out=%q", k, code, errno, ok, out)
+			}
+			t.Logf("读 %-12s = 拒（PROBE-ERRNO=%d）", k, errno)
+			continue
+		}
 		code, out := runInAppContainer(t, sid, cmd+` /c chcp 65001 >nul & type "`+targets[k]+`" 2>&1`, 30*time.Second)
 		if strings.Contains(out, "probe") || strings.Contains(out, "127.0.0.1") || code == 0 && !evidenceDenied(out) {
 			t.Logf("读 %-12s = 允许（内容命中/exit=0）", k)

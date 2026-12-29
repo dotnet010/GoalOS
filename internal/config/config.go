@@ -423,6 +423,44 @@ func equalStringSlices(a, b []string) bool {
 	return true
 }
 
+// survivingProviderAllowedForChanged 先抵消 Name 与 AllowedFor 完全相同的
+// provider，再检查同名剩余项是否两侧同时存在。纯增删和纯重排不属于修改既有
+// provider 的 AllowedFor；同名剩余项两侧同时存在则必有 surviving provider 被编辑。
+func survivingProviderAllowedForChanged(current, candidate []MultiLLMProvider) bool {
+	matchedCurrent := make([]bool, len(current))
+	matchedCandidate := make([]bool, len(candidate))
+	for i := range current {
+		for j := range candidate {
+			if matchedCandidate[j] || current[i].Name != candidate[j].Name {
+				continue
+			}
+			if equalStringSlices(current[i].AllowedFor, candidate[j].AllowedFor) {
+				matchedCurrent[i] = true
+				matchedCandidate[j] = true
+				break
+			}
+		}
+	}
+	remainingCurrent := make(map[string]int)
+	for i := range current {
+		if !matchedCurrent[i] {
+			remainingCurrent[current[i].Name]++
+		}
+	}
+	remainingCandidate := make(map[string]int)
+	for j := range candidate {
+		if !matchedCandidate[j] {
+			remainingCandidate[candidate[j].Name]++
+		}
+	}
+	for name, n := range remainingCurrent {
+		if n > 0 && remainingCandidate[name] > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // unsupportedReloadFields 是当前没有热生效消费者的字段；不得误称重启即可生效。
 func unsupportedReloadFields(current, candidate *Config) []string {
 	fields := make([]string, 0, 10)
@@ -462,13 +500,8 @@ func unsupportedReloadFields(current, candidate *Config) []string {
 	if current.Policy.RecoveryRetryMax != candidate.Policy.RecoveryRetryMax {
 		fields = append(fields, "policy.recovery_retry_max")
 	}
-	if len(current.MultiLLM.Providers) == len(candidate.MultiLLM.Providers) {
-		for i := range current.MultiLLM.Providers {
-			if !equalStringSlices(current.MultiLLM.Providers[i].AllowedFor, candidate.MultiLLM.Providers[i].AllowedFor) {
-				fields = append(fields, "multi_llm.providers.allowed_for")
-				break
-			}
-		}
+	if survivingProviderAllowedForChanged(current.MultiLLM.Providers, candidate.MultiLLM.Providers) {
+		fields = append(fields, "multi_llm.providers.allowed_for")
 	}
 	return fields
 }
