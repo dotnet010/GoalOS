@@ -63,13 +63,22 @@ run_expect() {
 
 deny_file() {
     local target="$1"
-    use_acl_protection=false
+    use_lock=false
     if command -v cygpath >/dev/null 2>&1 && command -v powershell >/dev/null 2>&1; then
-        use_acl_protection=true
-        local win_target
+        use_lock=true
+        local win_target ready win_ready pid
         win_target=$(LC_ALL=C.UTF-8 cygpath -w "$target")
-        # 保留文件存在但移除继承允许项；管理员环境也必须先证明确实不可读。
-        powershell -NoProfile -Command "\$acl=Get-Acl '$win_target'; \$acl.SetAccessRuleProtection(\$true,\$false); Set-Acl -Path '$win_target' -AclObject \$acl" >/dev/null || fail "unable to protect unreadable fixture ACL: $target"
+        ready="$target.lock-ready"
+        win_ready=$(LC_ALL=C.UTF-8 cygpath -w "$ready")
+        rm -f "$ready"
+        # 以 FileShare.None 持有普通文件，后续 grep/awk 打开必然 sharing violation；无需修改 ACL。
+        pid=$(powershell -NoProfile -Command "\$path='$win_target'; \$ready='$win_ready'; \$script='\$fs=[System.IO.File]::Open('''+\$path+''',''Open'',''ReadWrite'',''None''); Set-Content -Path '''+\$ready+''' -Value ready; Start-Sleep -Seconds 60; \$fs.Dispose()'; \$p=Start-Process powershell -ArgumentList '-NoProfile','-Command',\$script -PassThru; \$p.Id") || fail "unable to start file lock fixture: $target"
+        printf '%s' "$pid" > "$target.lock-pid"
+        for _ in $(seq 1 20); do
+            [ -f "$ready" ] && break
+            sleep 0.05
+        done
+        [ -f "$ready" ] || fail "file lock fixture not ready: $target"
     else
         chmod 000 "$target"
     fi
@@ -77,10 +86,11 @@ deny_file() {
 
 restore_file() {
     local target="$1"
-    if [ "$use_acl_protection" = true ]; then
-        local win_target
-        win_target=$(LC_ALL=C.UTF-8 cygpath -w "$target")
-        MSYS_NO_PATHCONV=1 icacls "$win_target" /reset >/dev/null || fail "unable to reset fixture ACL: $target"
+    if [ "$use_lock" = true ]; then
+        local pid
+        pid=$(<"$target.lock-pid")
+        powershell -NoProfile -Command "if(Get-Process -Id $pid -ErrorAction SilentlyContinue){Stop-Process -Id $pid -Force -Confirm:\$false}" >/dev/null || fail "unable to stop file lock fixture: $target"
+        rm -f "$target.lock-pid" "$target.lock-ready"
     else
         chmod 600 "$target"
     fi
@@ -95,9 +105,9 @@ assert_unreadable() {
 }
 
 run_denied() {
-    local expected="$1" root="$2" label="$3"
+    local expected="$1" root="$2" label="$3" mode="${4:-dangling}"
     local rc=0
-    deny_file "$root/开发文档/PROGRESS.md"
+    deny_file "$root/开发文档/PROGRESS.md" "$mode"
     assert_unreadable "$root/开发文档/PROGRESS.md"
     (cd "$root/GoalOS" && bash scripts/check-resolution-propagation.sh) >"$root/result.log" 2>&1 || rc=$?
     restore_file "$root/开发文档/PROGRESS.md"
@@ -247,7 +257,7 @@ root="$TMP_ROOT/layer1-unreadable"
 make_fixture "$root"
 write_resolutions "$root" no "      - must_exist: [\"R-394\"]"
 printf '# fixture\n---\nR-394\n' > "$root/开发文档/PROGRESS.md"
-run_denied 2 "$root" "Layer 1 unreadable target"
+run_denied 2 "$root" "Layer 1 unreadable target" existing
 grep -q '层1读取失败' "$root/result.log" || fail "missing Layer 1 read-error marker"
 
 # Layer 2 两种规则读取失败必须 exit 2；files 为空避免层1先行短路。
@@ -256,7 +266,7 @@ for rule_kind in must_exist must_not_exist; do
     make_fixture "$root"
     write_resolutions "$root" no "      - $rule_kind: [\"R-394\"]"$'\n        in_file: PROGRESS.md' NONE
     printf '# fixture\n---\nR-394\n' > "$root/开发文档/PROGRESS.md"
-    run_denied 2 "$root" "Layer 2 $rule_kind unreadable target"
+    run_denied 2 "$root" "Layer 2 $rule_kind unreadable target" existing
     if [ "$rule_kind" = must_exist ]; then
         if ! grep -q '必需模式执行失败' "$root/result.log"; then
             cat "$root/result.log" >&2

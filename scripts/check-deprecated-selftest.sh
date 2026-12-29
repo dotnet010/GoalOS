@@ -213,27 +213,40 @@ run_expect 2 "$root" "stale unscanned exemption"
 # 真实读取失败：deny 后先验证确实不可读，再运行并恢复 ACL/权限。
 run_denied_case() {
     local root="$1" target="$2" expected="$3" label="$4"
-    local use_acl_protection=false rc=0
+    local use_lock=false rc=0
     if command -v cygpath >/dev/null 2>&1 && command -v powershell >/dev/null 2>&1; then
-        use_acl_protection=true
-        local win_target
+        use_lock=true
+        local win_target ready win_ready pid
         win_target=$(LC_ALL=C.UTF-8 cygpath -w "$target")
-        # 保留文件存在但移除继承允许项；管理员环境也必须先证明确实不可读。
-        powershell -NoProfile -Command "\$acl=Get-Acl '$win_target'; \$acl.SetAccessRuleProtection(\$true,\$false); Set-Acl -Path '$win_target' -AclObject \$acl" >/dev/null || fail "unable to protect unreadable fixture ACL: $label"
+        ready="$target.lock-ready"
+        win_ready=$(LC_ALL=C.UTF-8 cygpath -w "$ready")
+        rm -f "$ready"
+        # 以 FileShare.None 持有普通文件，后续 grep/awk 打开必然 sharing violation；无需修改 ACL。
+        pid=$(powershell -NoProfile -Command "\$path='$win_target'; \$ready='$win_ready'; \$script='\$fs=[System.IO.File]::Open('''+\$path+''',''Open'',''ReadWrite'',''None''); Set-Content -Path '''+\$ready+''' -Value ready; Start-Sleep -Seconds 60; \$fs.Dispose()'; \$p=Start-Process powershell -ArgumentList '-NoProfile','-Command',\$script -PassThru; \$p.Id") || fail "unable to start file lock fixture: $label"
+        printf '%s' "$pid" > "$target.lock-pid"
+        for _ in $(seq 1 20); do
+            [ -f "$ready" ] && break
+            sleep 0.05
+        done
+        [ -f "$ready" ] || fail "file lock fixture not ready: $label"
     else
         chmod 000 "$target"
     fi
     if head -c 1 "$target" >/dev/null 2>&1; then
-        if [ "$use_acl_protection" = true ]; then
-            MSYS_NO_PATHCONV=1 icacls "$win_target" /reset >/dev/null
+        if [ "$use_lock" = true ]; then
+            pid=$(<"$target.lock-pid")
+            powershell -NoProfile -Command "if(Get-Process -Id $pid -ErrorAction SilentlyContinue){Stop-Process -Id $pid -Force -Confirm:\$false}" >/dev/null
+            rm -f "$target.lock-pid" "$target.lock-ready"
         else
             chmod 600 "$target"
         fi
         fail "unreadable precondition not met: $label"
     fi
     (cd "$root/GoalOS" && bash scripts/check-deprecated.sh) > "$root/denied.log" 2>&1 || rc=$?
-    if [ "$use_acl_protection" = true ]; then
-        MSYS_NO_PATHCONV=1 icacls "$win_target" /reset >/dev/null || fail "unable to reset fixture ACL: $label"
+    if [ "$use_lock" = true ]; then
+        pid=$(<"$target.lock-pid")
+        powershell -NoProfile -Command "if(Get-Process -Id $pid -ErrorAction SilentlyContinue){Stop-Process -Id $pid -Force -Confirm:\$false}" >/dev/null || fail "unable to stop file lock fixture: $label"
+        rm -f "$target.lock-pid" "$target.lock-ready"
     else
         chmod 600 "$target"
     fi
@@ -257,7 +270,7 @@ printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$te
 doc="$root/开发文档/$rel"
 mkdir -p "$(dirname "$doc")"
 printf '# fixture\n---\n%s\n' "$text" > "$doc"
-run_denied_case "$root" "$root/GoalOS/scripts/deprecated-exemptions.tsv" 2 "denied exemption file"
+run_denied_case "$root" "$root/GoalOS/scripts/deprecated-exemptions.tsv" 2 "denied exemption file" dangling
 
 # R-1695 可达文件豁免也有明确边界；相似文件名不得被豁免。
 # red-evidence/* 与 resolutions.yaml 均不在当前候选范围，不把“未扫描”误写成豁免通过。
