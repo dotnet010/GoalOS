@@ -21,14 +21,7 @@ mkdir_p() {
             case "$dir" in
                 *[!-~]*)
                     win_path=$(LC_ALL=C.UTF-8 cygpath -w "$dir")
-                    case "$win_path" in
-                        *" "*)
-                            powershell -NoProfile -Command "& cmd.exe /c mkdir '$win_path'" || fail "unable to create fixture directory: $dir"
-                            ;;
-                        *)
-                            MSYS_NO_PATHCONV=1 cmd.exe /c "if not exist $win_path mkdir $win_path" || fail "unable to create fixture directory: $dir"
-                            ;;
-                    esac
+                    powershell -NoProfile -Command "[System.IO.Directory]::CreateDirectory('$win_path') | Out-Null" || fail "unable to create fixture directory: $dir"
                     ;;
                 *)
                     mkdir -p "$dir"
