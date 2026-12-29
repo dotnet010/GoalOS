@@ -164,7 +164,7 @@ root="$TMP_ROOT/whitespace-exemptions"
 make_fixture "$root"
 write_resolutions "$root" no ""
 mkdir_p "$root/开发文档/移植Pi LLM层到Go"
-printf '# historical\n---\nR-3291 R-999999\n' > "$root/开发文档/移植Pi LLM层到Go/historical report.md"
+printf '# historical\n---\nR-3291 R-999999\n' > "$root/开发文档/移植Pi LLM层到Go/historical-report.md"
 run_expect 0 "$root" "whitespace and exact empty-number exemptions"
 grep -q '模式: 全量（工作区布局）' "$root/result.log" || fail "full workspace mode not asserted"
 
