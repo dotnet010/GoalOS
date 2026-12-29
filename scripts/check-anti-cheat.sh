@@ -72,8 +72,8 @@ EMPTY_FUNCS=0
 # 检测 1: 纯 return nil/true/false（原有逻辑）
 for f in $(find internal/ cmd/ pkg/ -name "*.go" -not -name "*_test.go" 2>/dev/null); do
     awk '/^func /{ fn=$0; body=""; in_body=0; next }
-         /^{/{ in_body=1; next }
-         /^}/{ if(in_body && body ~ /^[[:space:]]*return (nil|true|false)[[:space:]]*$/) print fn; in_body=0; body=""; next }
+         /^\{/{ in_body=1; next }
+         /^\}/{ if(in_body && body ~ /^[[:space:]]*return (nil|true|false)[[:space:]]*$/) print fn; in_body=0; body=""; next }
          { if(in_body) body=body$0 }' "$f" | while read -r fn; do
         echo "  ${RED}❌${NC} $f: $fn — 函数体仅 return nil/true/false"
         EMPTY_FUNCS=$((EMPTY_FUNCS + 1))
@@ -86,7 +86,7 @@ echo "── Layer B2: 注释+return空壳检测（v0.2.0 audit）──"
 for f in $(find internal/ -name "*.go" -not -name "*_test.go"); do
     awk '
     /^func /{ fn=$0; body=""; in_func=0; brace_count=0; next }
-    /^{/{ in_func=1; brace_count=1; next }
+    /^\{/{ in_func=1; brace_count=1; next }
     in_func {
         # 跳过注释行和空行，收集实际代码
         line = $0
@@ -97,7 +97,7 @@ for f in $(find internal/ -name "*.go" -not -name "*_test.go"); do
             body = body line
         }
     }
-    /^}/{
+    /^\}/{
         if (in_func) {
             brace_count--
             if (brace_count <= 0) {
