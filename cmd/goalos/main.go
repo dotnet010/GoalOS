@@ -489,6 +489,10 @@ func main() {
 		log.Fatalf("HTTP: %v（EADDRINUSE=大声失败，R-1378 同源）", err)
 	}
 	server := &http.Server{Handler: mux}
+	// HTTP stop/restart 与 OS signal 共用同一主等待 context；必须在任何 Serve
+	// goroutine 启动前一次性注册，避免健康运行期 hook 为 nil 或并发改写。
+	ctx, stop := newDaemonShutdownContext(api)
+	defer stop()
 	go func() {
 		log.Printf(`{"level":"INFO","ts":"%s","msg":"Step 13: HTTP on localhost:%d"}`, time.Now().Format(time.RFC3339), boundPort)
 		if err := server.Serve(tcpListener); err != nil && err != http.ErrServerClosed {
@@ -535,20 +539,25 @@ func main() {
 			}
 		}
 	}()
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	<-ctx.Done()
 	log.Printf(`{"level":"INFO","ts":"%s","msg":"Shutting down..."}`, time.Now().Format(time.RFC3339))
 	gov.Stop() // H18: 停止 auditFlushLoop + revokedTokensCleanup
 	bus.Shutdown()
 	log.Printf(`{"level":"INFO","ts":"%s","msg":"EventBus stopped."}`, time.Now().Format(time.RFC3339))
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Snapshot().Daemon.ShutdownTimeout)
-	defer cancel()
-	api.SetShutdownHook(func() { cancel() })
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.Snapshot().Daemon.ShutdownTimeout)
+	defer shutdownCancel()
 	server.Shutdown(shutdownCtx)
 	udsServer.Shutdown(shutdownCtx)
 	_ = os.Remove(socketPath) // UDS 治理通道清理（R-1378——无残留 socket 文件）
 	log.Printf(`{"level":"INFO","ts":"%s","msg":"GoalOS stopped."}`, time.Now().Format(time.RFC3339))
+}
+
+// newDaemonShutdownContext 将 HTTP stop/restart 与 SIGINT/SIGTERM 接到同一个
+// 主等待 context。hook 只负责非阻塞取消；实际清理由 main 单点执行，避免重复关闭。
+func newDaemonShutdownContext(api *daemon.Handler) (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	api.SetShutdownHook(stop)
+	return ctx, stop
 }
 
 // buildHTTPMux 组装 HTTP（TCP 面）路由表。
