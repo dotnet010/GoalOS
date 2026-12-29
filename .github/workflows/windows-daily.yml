@@ -43,6 +43,12 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # Test Pyramid 设计闸：prototype 测试全部在注册表具名分类，specialized（管理员/建账户等）测试不得泄入例行 lane；
+      # 纯静态 AST/YAML 机检，零账户操作。机检不通过则后续测试步不运行。
+      - name: Test Pyramid 分层与车道设计闸（scripts/check_test_pyramid.sh）
+        shell: bash
+        run: bash scripts/check_test_pyramid.sh
+
       - name: Staticcheck
         run: |
           # 钉版本：v0.8.0 起要求 Go >= 1.26，与 go.mod 的 1.25.0 不兼容（GOTOOLCHAIN=local 不会自动升级）
@@ -96,19 +102,27 @@ jobs:
           [ -n "$a1_line" ] && [ -n "$a2_line" ] || { echo 'missing A1/A2 runtime evidence'; exit 1; }
           [ "$a1_line" -lt "$a2_line" ] || { echo 'A1/A2 order invalid'; exit 1; }
 
-      # H5：完整 prototype 在 GitHub 托管的临时 Windows runner 执行。
-      # GOALOS_S266_SPIKE=1 只允许该 runner 的临时管理员窗口创建/删除测试账户，
-      # 不要求任何开发机或用户机器修改账户、ACL 或系统设置。逐轮检查真实耗时和零 SKIP。
-      - name: Prototype full lane（托管 runner 隔离验收——5 次且每次 ≤30s）
+      # H5：完整 prototype 在 GitHub 托管的临时 Windows runner 执行（routine/platform 非专项层）。
+      # Test Pyramid 分层纳管：lane=specialized 的测试（S-266 建账户/跨账户登录族）默认由 env 门禁关闭，
+      # 且此处用注册表派生的 -skip 正则按设计排除（不是 SKIP——零 --- SKIP 检查保持原样）；仅排除注册表
+      # specialized 集合，其余全部测试必须实际 PASS 且精确命中注册表预期 PASS 集，5 次每次包耗时 <=30s 不变。
+      # S-266 的实机特征化由本文件下方 s266-characterization job 承担（仅手动 workflow_dispatch 触发；严格原假设不进 CI，留作本地/未来单独显式复核）。
+      - name: Prototype full lane（托管 runner 非专项层验收——5 次且每次 ≤30s）
         env:
           CI: "true"
-          GOALOS_S266_SPIKE: "1"
         shell: bash
         run: |
+          skip_re=$(bash scripts/check_test_pyramid.sh --skip-regex)
+          if [ -n "$skip_re" ]; then
+            echo "registered specialized exclusion regex: $skip_re"
+          else
+            echo "empty skip_re from check_test_pyramid.sh --skip-regex" >&2
+            exit 1
+          fi
           for i in 1 2 3 4 5; do
             log_file="prototype-full-$i.log"
             status=0
-            go test -p 1 -count=1 -v -timeout 60s -tags prototype ./prototype/ >"$log_file" 2>&1 || status=$?
+            go test -p 1 -count=1 -v -timeout 60s -tags prototype -skip "$skip_re" ./prototype/ >"$log_file" 2>&1 || status=$?
             cat "$log_file"
             if [ "$status" -ne 0 ]; then
               exit "$status"
@@ -118,8 +132,49 @@ jobs:
               exit 1
             fi
             grep -q -- '--- PASS: TestAppContainer_DependencyLoad' "$log_file" || { echo "missing DependencyLoad PASS in run $i"; exit 1; }
-            grep -q -- '--- PASS: TestWinLogonZeroPrivilege' "$log_file" || { echo "missing WinLogon PASS in run $i"; exit 1; }
+            bash scripts/check_test_pyramid.sh --routine-log "$log_file" || exit 1
             seconds=$(sed -n 's/^ok[[:space:]]*github.com\/goalos\/goalos\/prototype[[:space:]]*\([0-9][0-9.]*\)s$/\1/p' "$log_file")
             [ -n "$seconds" ] || { echo "missing package duration in run $i"; exit 1; }
             awk -v value="$seconds" 'BEGIN { exit !(value+0 <= 30.0) }' || { echo "prototype run $i exceeds 30s: $seconds"; exit 1; }
           done
+
+  # S-266 专项特征化 job：放在已在默认分支 main 上的 windows-daily.yml 内（独立新 workflow 不在默认分支则 GitHub 不允许 workflow_dispatch）。
+  # 仅手动触发：push/schedule 下本 job 按 job 级 if 不运行（记 NOT_RUN，绝不写成 PASS，也不影响 windows-build-test）；
+  # 手动 dispatch 时 windows-build-test 与本 job 并行都运行。本 job 内零 inputs、零步骤级 if、零 continue-on-error、无 hypothesis 可选步。
+  # 绿色结论仅表示「特征化已执行并被分类」（available 或 unavailable errno=127），绝不等于零特权 CreateProcessWithLogonW 可用，也非发版门禁。
+  s266-characterization:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify checkout SHA matches GITHUB_SHA
+        shell: bash
+        run: |
+          actual=$(git rev-parse HEAD)
+          echo "dispatch_ref=${GITHUB_REF} workflow_run_sha=${GITHUB_SHA} checkout_head=$actual"
+          if [ "$actual" != "$GITHUB_SHA" ]; then
+            echo "::error::checked out HEAD ($actual) does not match GITHUB_SHA ($GITHUB_SHA)" >&2
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Test Pyramid design gate
+        shell: bash
+        run: bash scripts/check_test_pyramid.sh
+
+      - name: Run S-266 characterization (classify available vs known-unavailable 127)
+        shell: bash
+        env:
+          S266_LOG_DIR: tmp/s266_specialized
+        run: bash scripts/run_s266_specialized.sh characterize

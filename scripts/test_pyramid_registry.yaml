@@ -1,0 +1,137 @@
+# Test Pyramid 注册表（Test Pyramid classification registry）——prototype/ 精确具名登记与车道权威
+#
+# 双轴语义（命名纪律 R-1114：测试层级一律称「金字塔第 N 层」，禁用 L 前缀编号）：
+#   layer（验证层级，对应测试规范 金字塔第1层~第6层）：
+#     unit        金字塔第1层 单元（纯函数/纯参数负例/进程内逻辑，零账户/零提权副作用）
+#     contract    金字塔第2层 契约（MUST/MUST_NOT 行为契约——如池清零/重校验契约）
+#     integration 金字塔第3层 集成（真实 OS 沙箱/IPC/令牌/登录机制交互探针）
+#     e2e         金字塔第4层 端到端（完整用户旅程——prototype 当前无 e2e 条目）
+#     benchmark   金字塔第5层 基准 / release 金字塔第6层 发布就绪（枚举预留，当前 prototype 无条目）
+#   lane（执行车道——正交于 layer，决定由哪条 CI 车道、在什么环境契约下执行）：
+#     routine     常规车道：默认 unit/contract/integration 中零管理员要求、零建账户、无 live 外部依赖的测试。
+#                 windows-daily 例行完整 prototype 车道必须实际 PASS（零 SKIP，精确 PASS 集比对，包耗时 <=30s）。
+#     platform    平台/OS 原型与平台特测车道：真实 OS 沙箱/IPC/令牌/ACL 机制测试（prototype 内 AppContainer/pipe/token 族
+#                 在 windows-daily prototype 步与 make race prototype 步执行，windows-daily 要求零 SKIP）；
+#                 Linux TestModeB_Spike 保留 R-1452 Landlock ABI 能力门禁（内核 ABI=0 时合法 SKIP，不写成 PASS）；
+#                 非 prototype 的 platformtest 物理传输族继续沿用既有 platformtest 车道，不做大规模搬迁。
+#     specialized 专项环境车道：需管理员、建删本地账户、跨账户登录或特定外部环境（S-266 族）。
+#                 (1) 默认 env 门禁关闭（os.Getenv 门禁 + t.Skip，机检强制函数体内存在该门禁）；
+#                 (2) windows-daily 例行完整 prototype 与 Makefile race prototype 均用注册表派生的 --skip-regex 显式排除
+#                     （只排除本 lane 适用当前 GOOS 的测试，非空才传 -skip；不产生 --- SKIP）；
+#                 (3) CI 中只能由 windows-daily.yml 内 s266-characterization job（仅手动 workflow_dispatch，无 inputs，
+#                     无 hypothesis 可选步）触发 characterize 模式，实际执行并经 s266verify 核验显式分类标记
+#                     （available 或 unavailable errno=127；未知 errno 必红）；独立 s266_winlogon_specialized.yml 禁止存在；
+#                     hypothesis 模式（TestWinLogonZeroPrivilege）仅留本地/未来单独显式复核，不进 CI。
+#
+# 命名与维护纪律：
+#   - 本文件及新增文件名遵循 ASCII 字母/数字/下划线（file 字段由机检验证该文件名白名单）。
+#   - 新增/删除/改名 prototype 顶层测试必须同刀更新本表（先代码后登记；本机检强制双向集合精确相等）。
+#   - 外部套件 onboarding：先把目录加入 scope 并登记全部测试（scope 必须保留 prototype），再入 CI；不做一次性全库重写。
+version: 1
+scope: [prototype]
+tests:
+  - name: TestRuntime_WarmPool_ZeroingCalled
+    file: prototype/pool_contract_test.go
+    layer: contract
+    lane: routine
+    goos: any
+  - name: TestRuntime_Workspace_ReverifyOnMount
+    file: prototype/pool_contract_test.go
+    layer: contract
+    lane: routine
+    goos: any
+  - name: TestRuntime_T2Prototype_Measurement
+    file: prototype/pool_contract_test.go
+    layer: contract
+    lane: routine
+    goos: any
+  - name: TestRuntime_WarmPool_CrossSessionResidue
+    file: prototype/pool_contract_test.go
+    layer: contract
+    lane: routine
+    goos: any
+  - name: TestConnectNamedPipeReady_RejectsInvalidHandle
+    file: prototype/appcontainer_spawn_windows_test.go
+    layer: unit
+    lane: routine
+    goos: windows
+  - name: TestAppContainer_ACLMap
+    file: prototype/appcontainer_aclmap_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestAppContainer_DynamicBinary
+    file: prototype/appcontainer_dynamic_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestAppContainer_CapabilityGranularity
+    file: prototype/appcontainer_fix2_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestAppContainer_DuplexPipeForwarder
+    file: prototype/appcontainer_fix2_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestAppContainer_SharedCapabilityGrant
+    file: prototype/appcontainer_fix_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestAppContainer_LoopbackForwarder
+    file: prototype/appcontainer_fix_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestAppContainer_ProfileLifecycle
+    file: prototype/appcontainer_profile_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestAppContainer_DependencyLoad
+    file: prototype/appcontainer_toolchain_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestAppContainer_Loopback
+    file: prototype/appcontainer_toolchain_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestAppContainer_FirstPrinciples
+    file: prototype/appcontainer_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestPipeIsoDuplex
+    file: prototype/pipeiso2_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestPipeIso
+    file: prototype/pipeiso_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestSelfRestrictedToken_PrivilegeExemption
+    file: prototype/selftoken_windows_test.go
+    layer: integration
+    lane: platform
+    goos: windows
+  - name: TestModeB_Spike
+    file: prototype/modeb_linux_test.go
+    layer: integration
+    lane: platform
+    goos: linux
+  - name: TestWinLogonZeroPrivilege
+    file: prototype/winlogon_windows_test.go
+    layer: integration
+    lane: specialized
+    goos: windows
+  - name: TestWinLogonS266Characterization
+    file: prototype/winlogon_windows_test.go
+    layer: integration
+    lane: specialized
+    goos: windows

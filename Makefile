@@ -35,7 +35,7 @@ test:
 race:
 	go test $(RACE_PACKAGE_FLAGS) -count=1 -timeout 120s -race ./...
 	@echo "=== prototype 族（构建 tag 隔离——不进发布二进制；W7 T2 出数闸=R-1478-3） ==="
-	go test $(RACE_PACKAGE_FLAGS) -count=1 -timeout 60s -tags prototype ./prototype/
+	@skip_re=$$(bash scripts/check_test_pyramid.sh --skip-regex) || { echo "make race: check_test_pyramid.sh --skip-regex failed" >&2; exit 1; }; set -- $(RACE_PACKAGE_FLAGS) -count=1 -timeout 60s -tags prototype; if [ -n "$$skip_re" ]; then set -- "$$@" -skip "$$skip_re"; fi; go test "$$@" ./prototype/
 
 lint:
 	go vet ./...
@@ -130,6 +130,7 @@ ci: lint build
 	@bash scripts/check-error-codes.sh || exit 1
 	@bash scripts/check-risk-table.sh || exit 1
 	@bash scripts/check-sensitive-path-write.sh || exit 1
+	@bash scripts/check_test_pyramid.sh || exit 1
 	@$(MAKE) build-xinchuang
 	@echo "=== Running full race tests ==="
 	@go test -count=1 -timeout 180s -race ./...
