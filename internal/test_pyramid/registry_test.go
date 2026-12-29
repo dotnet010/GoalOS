@@ -802,7 +802,7 @@ func TestPyramidMakefile_RacePrototypeRecipeShellBehavior(t *testing.T) {
 	}
 
 	t.Run("windows_race_excludes_both_specialized_with_p1_and_60s", func(t *testing.T) {
-		rc, args, out := runMakefileRacePrototypeRecipe(t, []string{"-n", "race"}, []string{
+		rc, args, out := runMakefileRacePrototypeRecipe(t, []string{"-n", "race", "RACE_PACKAGE_FLAGS=-p 1"}, []string{
 			"STUB_SKIP_STDOUT_SET=1", "STUB_SKIP_STDOUT=" + winSkip, "STUB_SKIP_RC=0",
 		})
 		if rc != 0 {
