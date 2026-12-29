@@ -1,8 +1,8 @@
 #!/bin/bash
 # 真实 check-resolution-propagation.sh 的小型全工作区反例集。
 set -euo pipefail
-export LC_ALL=C
-export LANG=C
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 TMP_ROOT=$(mktemp -d)

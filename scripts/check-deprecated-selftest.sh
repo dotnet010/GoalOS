@@ -1,8 +1,8 @@
 #!/bin/bash
 # 对每条精确豁免执行一正一反自测；不得只验证总集合碰巧为绿。
 set -euo pipefail
-export LC_ALL=C
-export LANG=C
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 EXEMPTIONS="$SCRIPT_DIR/deprecated-exemptions.tsv"
