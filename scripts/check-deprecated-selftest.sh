@@ -13,10 +13,36 @@ fail() {
     echo "[SELFTEST-FAIL] $*" >&2
     exit 1
 }
+
+mkdir_p() {
+    if command -v cygpath >/dev/null 2>&1 && command -v powershell >/dev/null 2>&1; then
+        local dir win_path
+        for dir in "$@"; do
+            case "$dir" in
+                *[!-~]*)
+                    win_path=$(LC_ALL=C.UTF-8 cygpath -w "$dir")
+                    case "$win_path" in
+                        *" "*)
+                            powershell -NoProfile -Command "& cmd.exe /c mkdir '$win_path'" || fail "unable to create fixture directory: $dir"
+                            ;;
+                        *)
+                            MSYS_NO_PATHCONV=1 cmd.exe /c "if not exist $win_path mkdir $win_path" || fail "unable to create fixture directory: $dir"
+                            ;;
+                    esac
+                    ;;
+                *)
+                    mkdir -p "$dir"
+                    ;;
+            esac
+        done
+    else
+        mkdir -p "$@"
+    fi
+}
 make_fixture() {
     local root="$1"
     fixtures=$((fixtures + 1))
-    mkdir -p "$root/GoalOS/scripts" "$root/开发文档"
+    mkdir_p "$root/GoalOS/scripts" "$root/开发文档"
     cp "$SCRIPT_DIR/check-deprecated.sh" "$root/GoalOS/scripts/"
     cp "$SCRIPT_DIR/filter_deprecated_hits.awk" "$root/GoalOS/scripts/"
     cp "$EXEMPTIONS" "$root/GoalOS/scripts/"
@@ -68,7 +94,7 @@ while IFS=$'\t' read -r rel families budget expected_hash text extra || [ -n "$r
     make_fixture "$root"
     printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
     doc="$root/开发文档/$rel"
-    mkdir -p "$(dirname "$doc")"
+    mkdir_p "$(dirname "$doc")"
     printf '# fixture\n---\n%s\n' "$text" > "$doc"
     run_expect 0 "$root" "positive exemption $entry ($rel)"
     positive=$((positive + 1))
@@ -77,7 +103,7 @@ while IFS=$'\t' read -r rel families budget expected_hash text extra || [ -n "$r
     make_fixture "$root"
     printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
     doc="$root/开发文档/$rel"
-    mkdir -p "$(dirname "$doc")"
+    mkdir_p "$(dirname "$doc")"
     printf '# fixture\n---\n%s\n%s\n' "$text" "$text$suffix" > "$doc"
     run_expect 1 "$root" "negative exemption $entry ($rel$suffix)"
     negative=$((negative + 1))
@@ -87,7 +113,7 @@ while IFS=$'\t' read -r rel families budget expected_hash text extra || [ -n "$r
     make_fixture "$root"
     printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
     doc="$root/开发文档/$rel"
-    mkdir -p "$(dirname "$doc")"
+    mkdir_p "$(dirname "$doc")"
     printf '# fixture\n---\n%sX\n' "$text" > "$doc"
     run_expect 2 "$root" "exact full-text mismatch $entry ($rel)"
     exactness=$((exactness + 1))
@@ -107,7 +133,7 @@ while IFS=$'\t' read -r rel families budget expected_hash text extra || [ -n "$r
     make_fixture "$root"
     printf '%s\t%s\t%s\t%s\t%s\r\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
     doc="$root/开发文档/$rel"
-    mkdir -p "$(dirname "$doc")"
+    mkdir_p "$(dirname "$doc")"
     printf '# fixture\r\n---\r\n' > "$doc"
     for _ in $(seq 1 "$((budget + 1))"); do
         printf '%s\n' "$text"
@@ -120,7 +146,7 @@ while IFS=$'\t' read -r rel families budget expected_hash text extra || [ -n "$r
     make_fixture "$root"
     printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
     doc="$root/开发文档/$rel"
-    mkdir -p "$(dirname "$doc")"
+    mkdir_p "$(dirname "$doc")"
     printf '# fixture\n---\n' > "$doc"
     run_expect 2 "$root" "stale missing line $entry ($rel)"
     stale_errors=$((stale_errors + 1))
@@ -130,7 +156,7 @@ while IFS=$'\t' read -r rel families budget expected_hash text extra || [ -n "$r
     make_fixture "$root"
     printf '%s\t%s\t%s\t%s\t%s\r\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
     doc="$root/开发文档/$rel"
-    mkdir -p "$(dirname "$doc")"
+    mkdir_p "$(dirname "$doc")"
     printf '# fixture\r\n---\r\n%s\r\n' "$text" > "$doc"
     run_expect 0 "$root" "CRLF exact exemption $entry ($rel)"
     crlf_cases=$((crlf_cases + 1))
@@ -188,7 +214,7 @@ for spec in bad-hash extra-tab budget-zero budget-alpha bad-family duplicate-fam
         printf '%b\n' "$row" >> "$root/GoalOS/scripts/deprecated-exemptions.tsv"
     fi
     doc="$root/开发文档/$rel"
-    mkdir -p "$(dirname "$doc")"
+    mkdir_p "$(dirname "$doc")"
     printf '# fixture\n---\n%s\n' "$text" > "$doc"
     run_expect 2 "$root" "malformed TSV $spec"
 done
@@ -198,7 +224,7 @@ root="$TMP_ROOT/unterminated-final-record"
 make_fixture "$root"
 printf '%s\t%s\t%s\t%s\t%s' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
 doc="$root/开发文档/$rel"
-mkdir -p "$(dirname "$doc")"
+mkdir_p "$(dirname "$doc")"
 printf '# fixture\n---\n%s\n' "$text" > "$doc"
 run_expect 0 "$root" "unterminated final TSV record"
 
@@ -260,7 +286,7 @@ root="$TMP_ROOT/denied-document"
 make_fixture "$root"
 printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
 doc="$root/开发文档/$rel"
-mkdir -p "$(dirname "$doc")"
+mkdir_p "$(dirname "$doc")"
 printf '# fixture\n---\n%s\n' "$text" > "$doc"
 run_denied_case "$root" "$doc" 2 "denied candidate document"
 
@@ -268,7 +294,7 @@ root="$TMP_ROOT/denied-exemptions"
 make_fixture "$root"
 printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
 doc="$root/开发文档/$rel"
-mkdir -p "$(dirname "$doc")"
+mkdir_p "$(dirname "$doc")"
 printf '# fixture\n---\n%s\n' "$text" > "$doc"
 run_denied_case "$root" "$root/GoalOS/scripts/deprecated-exemptions.tsv" 2 "denied exemption file" dangling
 
@@ -279,13 +305,13 @@ for spec in stub-ok stub-red; do
     make_fixture "$root"
     printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
     doc="$root/开发文档/$rel"
-    mkdir -p "$(dirname "$doc")"
+    mkdir_p "$(dirname "$doc")"
     printf '# fixture\n---\n%s\n' "$text" > "$doc"
     case "$spec" in
         stub-ok) target="$root/开发文档/stub追踪清单.md" expected=0 ;;
         stub-red) target="$root/开发文档/stub追踪清单-other.md" expected=1 ;;
     esac
-    mkdir -p "$(dirname "$target")"
+    mkdir_p "$(dirname "$target")"
     printf '# fixture\n---\nL1\n' > "$target"
     run_expect "$expected" "$root" "$spec"
 done
@@ -296,7 +322,7 @@ for spec in code-test-ok code-test-red code-comment-ok code-comment-red; do
     make_fixture "$root"
     printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
     doc="$root/开发文档/$rel"
-    mkdir -p "$(dirname "$doc")"
+    mkdir_p "$(dirname "$doc")"
     printf '# fixture\n---\n%s\n' "$text" > "$doc"
     case "$spec" in
         code-test-ok) target="$root/GoalOS/internal/daemon/dashboard_removed_contract_test.go" content='Dashboard' expected=0 ;;
@@ -304,7 +330,7 @@ for spec in code-test-ok code-test-red code-comment-ok code-comment-red; do
         code-comment-ok) target="$root/GoalOS/internal/daemon/example.go" content='// 已拆除 R-1372 Dashboard' expected=0 ;;
         code-comment-red) target="$root/GoalOS/internal/daemon/example.go" content='fmt.Println("Dashboard")' expected=1 ;;
     esac
-    mkdir -p "$(dirname "$target")"
+    mkdir_p "$(dirname "$target")"
     printf '%s\n' "$content" > "$target"
     run_expect "$expected" "$root" "$spec"
 done
@@ -332,7 +358,7 @@ root="$TMP_ROOT/stale-and-unexempt"
 make_fixture "$root"
 printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
 doc="$root/开发文档/$rel"
-mkdir -p "$(dirname "$doc")"
+mkdir_p "$(dirname "$doc")"
 printf '# fixture\n---\n%s\n%s\n未登记 L1\n' "$text" "$text" > "$doc"
 run_expect 2 "$root" "stale plus unexempt hit"
 
@@ -341,7 +367,7 @@ root="$TMP_ROOT/r1656-hit"
 make_fixture "$root"
 printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
 doc="$root/开发文档/$rel"
-mkdir -p "$(dirname "$doc")"
+mkdir_p "$(dirname "$doc")"
 printf '# fixture\n---\n%s\nWindows 已达真 I3\n' "$text" > "$doc"
 run_expect 1 "$root" "R-1656 forbidden Windows claim"
 grep -q 'Windows 已达真 I3' "$root/result.log" || fail "missing R-1656 hit"
@@ -350,7 +376,7 @@ root="$TMP_ROOT/r1656-control"
 make_fixture "$root"
 printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$families" "$budget" "$expected_hash" "$text" > "$root/GoalOS/scripts/deprecated-exemptions.tsv"
 doc="$root/开发文档/$rel"
-mkdir -p "$(dirname "$doc")"
+mkdir_p "$(dirname "$doc")"
 printf '# fixture\n---\n%s\nWindows 功能正常\n' "$text" > "$doc"
 run_expect 0 "$root" "R-1656 non-claim control"
 

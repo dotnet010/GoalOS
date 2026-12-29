@@ -13,9 +13,35 @@ fail() {
     exit 1
 }
 
+mkdir_p() {
+    if command -v cygpath >/dev/null 2>&1 && command -v powershell >/dev/null 2>&1; then
+        local dir win_path
+        for dir in "$@"; do
+            case "$dir" in
+                *[!-~]*)
+                    win_path=$(LC_ALL=C.UTF-8 cygpath -w "$dir")
+                    case "$win_path" in
+                        *" "*)
+                            powershell -NoProfile -Command "& cmd.exe /c mkdir '$win_path'" || fail "unable to create fixture directory: $dir"
+                            ;;
+                        *)
+                            MSYS_NO_PATHCONV=1 cmd.exe /c "if not exist $win_path mkdir $win_path" || fail "unable to create fixture directory: $dir"
+                            ;;
+                    esac
+                    ;;
+                *)
+                    mkdir -p "$dir"
+                    ;;
+            esac
+        done
+    else
+        mkdir -p "$@"
+    fi
+}
+
 make_fixture() {
     local root="$1"
-    mkdir -p "$root/GoalOS/scripts/toolcheck" "$root/GoalOS/vendor/gopkg.in/yaml.v3" "$root/开发文档"
+    mkdir_p "$root/GoalOS/scripts/toolcheck" "$root/GoalOS/vendor/gopkg.in/yaml.v3" "$root/开发文档"
     cp "$SCRIPT_DIR/check-resolution-propagation.sh" "$root/GoalOS/scripts/"
     cp "$SCRIPT_DIR/resolution-ghost-exemptions.tsv" "$root/GoalOS/scripts/"
     cp "$REPO_DIR/go.mod" "$root/GoalOS/go.mod"
@@ -137,7 +163,7 @@ fi
 root="$TMP_ROOT/whitespace-exemptions"
 make_fixture "$root"
 write_resolutions "$root" no ""
-mkdir -p "$root/开发文档/移植Pi LLM层到Go"
+mkdir_p "$root/开发文档/移植Pi LLM层到Go"
 printf '# historical\n---\nR-3291 R-999999\n' > "$root/开发文档/移植Pi LLM层到Go/historical report.md"
 run_expect 0 "$root" "whitespace and exact empty-number exemptions"
 grep -q '模式: 全量（工作区布局）' "$root/result.log" || fail "full workspace mode not asserted"
