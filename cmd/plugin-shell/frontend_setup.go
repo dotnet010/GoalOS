@@ -7,14 +7,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"github.com/goalos/goalos/internal/execsafe"
 )
 
 func defaultTmpDir(workspace string) string {
 	return filepath.Join(workspace, ".goalos-tmp")
 }
 
+// newWorkerProcessCommand 只构造命令，不创建管道或进程，也不提前占用 stdio。
+// 环境为显式非 secret 白名单（workerBaseEnv）——不含 sessionToken。
+func newWorkerProcessCommand(selfExe string) *exec.Cmd {
+	cmd := exec.Command(selfExe, workerMarker)
+	cmd.Env = workerBaseEnv()
+	cmd.SysProcAttr = workerSpawnSysProcAttr()
+	return cmd
+}
+
 // spawnWorkerProcess 拉起 shell worker 子进程（必须在 seccomp Apply 之前调用）。
-// 环境为显式非 secret 白名单（workerBaseEnv）——不含 sessionToken；stderr 指向系统 null 设备（绝不污染 HMAC 或卡管道）。
 func spawnWorkerProcess() (cmd *exec.Cmd, stdin io.WriteCloser, stdout io.ReadCloser, err error) {
 	selfExe, err := os.Executable()
 	if err != nil {
@@ -23,10 +33,7 @@ func spawnWorkerProcess() (cmd *exec.Cmd, stdin io.WriteCloser, stdout io.ReadCl
 	if resolved, rerr := filepath.EvalSymlinks(selfExe); rerr == nil {
 		selfExe = resolved
 	}
-	cmd = exec.Command(selfExe, workerMarker)
-	cmd.Env = workerBaseEnv()
-	cmd.SysProcAttr = workerSpawnSysProcAttr()
-	cmd.Stderr = nil // os/exec 连接至 os.DevNull
+	cmd = newWorkerProcessCommand(selfExe)
 
 	stdin, err = cmd.StdinPipe()
 	if err != nil {
@@ -39,7 +46,7 @@ func spawnWorkerProcess() (cmd *exec.Cmd, stdin io.WriteCloser, stdout io.ReadCl
 		}
 		return nil, nil, nil, fmt.Errorf("worker stdout pipe: %w", err)
 	}
-	if err := cmd.Start(); err != nil {
+	if err := execsafe.Start(cmd); err != nil {
 		// os/exec 在 Start 失败时会自行关闭 StdinPipe/StdoutPipe——重复 Close 只产生 os.ErrClosed 噪声。
 		if cerr := stdin.Close(); cerr != nil && !errors.Is(cerr, os.ErrClosed) {
 			return nil, nil, nil, fmt.Errorf("worker start: %w (stdin close failed: %v)", err, cerr)

@@ -22,6 +22,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goalos/goalos/internal/execsafe"
 	"github.com/goalos/goalos/internal/runtime/probe"
 )
 
@@ -172,6 +174,45 @@ func writeHelperTwoLine(v interface{}, token string, forceBadHMAC bool) error {
 	return err
 }
 
+// newTreeHelperChildCommand 只构造孙进程命令；nil stdio 由真实启动边界统一处理。
+func newTreeHelperChildCommand(self, lateFile string) *exec.Cmd {
+	child := exec.Command(self, "-test.run=^TestExecutorContractHelperProcess$", "--", "late-writer", lateFile)
+	child.Env = []string{"PATH=" + os.Getenv("PATH")}
+	return child
+}
+
+// TestExecutorTreeHelperStartAvoidsNullDevice — layer: unit, lane: routine。
+// 必定失败的启动证明 nil stdio 已在真正 Start 前准备，而不是只在构造函数里表面配置。
+func TestExecutorTreeHelperStartAvoidsNullDevice(t *testing.T) {
+	cmd := newTreeHelperChildCommand(filepath.Join(t.TempDir(), "missing-tree-helper"), "late-file")
+	if err := execsafe.Start(cmd); err == nil {
+		t.Fatal("缺失 tree helper 不应启动成功")
+	}
+	if cmd.Stdin == nil {
+		t.Fatal("tree helper Stdin=nil 会打开 NUL")
+	}
+	if _, ok := cmd.Stdin.(*os.File); ok {
+		t.Fatal("tree helper Stdin 不得为 *os.File")
+	}
+	if raw, err := io.ReadAll(cmd.Stdin); err != nil || len(raw) != 0 {
+		t.Fatalf("tree helper Stdin 必须为 EOF: raw=%q err=%v", raw, err)
+	}
+	for name, w := range map[string]io.Writer{"stdout": cmd.Stdout, "stderr": cmd.Stderr} {
+		if w == nil {
+			t.Fatalf("tree helper %s=nil 会打开 NUL", name)
+		}
+		if _, ok := w.(*os.File); ok {
+			t.Fatalf("tree helper %s 不得为 *os.File", name)
+		}
+		if n, err := io.WriteString(w, "discard-probe"); err != nil || n != len("discard-probe") {
+			t.Fatalf("tree helper %s 丢弃 writer 不可用: n=%d err=%v", name, n, err)
+		}
+	}
+	if cmd.Process != nil {
+		t.Fatal("失败启动不得暴露孙进程")
+	}
+}
+
 // runExecutorContractHelper 在子测试二进制进程内扮演协议夹具/进程树夹具。
 func runExecutorContractHelper(args []string) int {
 	mode := args[0]
@@ -200,10 +241,8 @@ func runExecutorContractHelper(args []string) int {
 		if len(args) < 2 {
 			return 2
 		}
-		self := os.Args[0]
-		child := exec.Command(self, "-test.run=^TestExecutorContractHelperProcess$", "--", "late-writer", args[1])
-		child.Env = []string{"PATH=" + os.Getenv("PATH")}
-		if err := child.Start(); err != nil {
+		child := newTreeHelperChildCommand(os.Args[0], args[1])
+		if err := execsafe.Start(child); err != nil {
 			return 4
 		}
 		// 孙进程句柄故意不等待：超时测试必须依靠进程组/Job/命名空间绞杀清理它。

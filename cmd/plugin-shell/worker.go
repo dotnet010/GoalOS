@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/goalos/goalos/internal/execsafe"
 )
 
 const (
@@ -301,8 +303,8 @@ func executeWorkerCommand(req workerRequest) workerResponse {
 }
 
 // executeWorkerCommandWithGuard 执行单条 shell 命令：
-//   - 根进程退出（cmd.Process.Wait()）与 stdout/stderr 管道排空（独立 drain goroutine）分离跟踪——
-//     不经 cmd.Wait() 合并等待，因此根命令成功退出后绝不产生 exec.ErrWaitDelay 误判 failure；
+//   - 根进程等待/回收统一由 guard.reap 负责（最终调用 cmd.Wait），与 stdout/stderr 管道排空（独立 drain goroutine）分离跟踪——
+//     自管 *os.File 不经 Cmd 内部复制 goroutine 合并等待；finishRootExit 对 exec.ErrWaitDelay 防御性放行，避免根命令成功退出被误判 failure；
 //   - Linux 在根进程回收前完成进程组清理；Windows 在等管道 EOF 前关闭 KILL_ON_JOB_CLOSE 句柄，
 //     再有界等待管道 EOF（兜底关闭读端防脱管子进程吊死 worker）；
 //   - 超时保持 guard.kill(cmd) 整树绞杀（pgid SIGKILL / TerminateJobObject），返回 worker 结构化超时结果。
@@ -331,7 +333,8 @@ func executeWorkerCommandWithGuard(req workerRequest, guard shellTreeGuardAPI) w
 	cmd := buildShellCommand(req.Command)
 	cmd.Dir = req.Workspace
 	cmd.Env = shellEnvNonSecret(req.Workspace, req.Tmp)
-	// 自管 OS 管道读端 + cmd.Process.Wait()：不使用 cmd.Wait() 的 pipe 合并等待，故不依赖 WaitDelay。
+	// stdout/stderr 使用自管 *os.File 与有界读端；guard.reap 独占 cmd.Wait。
+	// execsafe.Start 只补 nil stdin，不接管根等待、管道关闭或进程树清理。
 
 	outR, outW, err := os.Pipe()
 	if err != nil {
@@ -369,7 +372,7 @@ func executeWorkerCommandWithGuard(req workerRequest, guard shellTreeGuardAPI) w
 		closeAllFour()
 		return fail("process group/job setup failed (fail-closed): " + err.Error())
 	}
-	if err := cmd.Start(); err != nil {
+	if err := execsafe.Start(cmd); err != nil {
 		closeErr := guard.close()
 		closeAllFour()
 		return fail("shell start failed: " + errors.Join(err, closeErr).Error())

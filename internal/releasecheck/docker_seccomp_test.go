@@ -1,6 +1,7 @@
 package releasecheck_test
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -293,6 +294,12 @@ func cloneSeccompDocument(t *testing.T, doc map[string]any) map[string]any {
 	return cloned
 }
 
+func dockerMobyBaselineDigest(raw []byte) string {
+	// 固定上游摘要绑定 LF 规范字节；Windows checkout 的 CRLF 表示不改变 JSON 规则。
+	canonical := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+	return fmt.Sprintf("%x", sha256.Sum256(canonical))
+}
+
 // TestDockerBwrapSeccomp_ExactMobyBaselineDelta — layer: contract, lane: routine。
 // 完整策略必须等于固定 SHA 的 Moby v27.5.1 基线 + 已登记四条增量。
 func TestDockerBwrapSeccomp_ExactMobyBaselineDelta(t *testing.T) {
@@ -302,13 +309,31 @@ func TestDockerBwrapSeccomp_ExactMobyBaselineDelta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fmt.Sprintf("%x", sha256.Sum256(baselineRaw)); got != dockerMobyBaselineSHA256 {
+	if got := dockerMobyBaselineDigest(baselineRaw); got != dockerMobyBaselineSHA256 {
 		t.Fatalf("Moby 基线 SHA-256=%s，希望 %s", got, dockerMobyBaselineSHA256)
 	}
 	current := loadSeccompDocument(t, filepath.Join(root, "scripts", "docker_bwrap_seccomp.json"))
 	upstream := loadSeccompDocument(t, baselinePath)
 	if err := assertDockerSeccompExactBaselineDelta(current, upstream, dockerMeasuredSeccompDelta(t)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestDockerBwrapSeccomp_BaselineHashCanonicalizesCRLFOnly — layer: contract, lane: routine。
+func TestDockerBwrapSeccomp_BaselineHashCanonicalizesCRLFOnly(t *testing.T) {
+	root := smokeRepoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "internal", "releasecheck", "testdata", "docker_moby_v27_5_1", "default.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+	crlf := bytes.ReplaceAll(canonical, []byte("\n"), []byte("\r\n"))
+	if got := dockerMobyBaselineDigest(crlf); got != dockerMobyBaselineSHA256 {
+		t.Fatalf("CRLF 表示应归一到固定 LF 摘要，got=%s want=%s", got, dockerMobyBaselineSHA256)
+	}
+	mutated := append(append([]byte(nil), canonical...), byte(' '))
+	if got := dockerMobyBaselineDigest(mutated); got == dockerMobyBaselineSHA256 {
+		t.Fatal("非换行内容变异不得匹配固定 Moby 基线摘要")
 	}
 }
 

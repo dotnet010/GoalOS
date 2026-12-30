@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/goalos/goalos/internal/execsafe"
 )
 
 // TestWorkerUnitHelperProcess 子进程夹具（无 `--` 时做真实断言自检，不产生无条件 SKIP）。
@@ -209,6 +211,59 @@ func TestShellCmdExactShellFlags(t *testing.T) {
 		if len(cmd.Args) != 3 || cmd.Args[0] != "/bin/sh" || cmd.Args[1] != "-c" || cmd.Args[2] != cmdStr {
 			t.Fatalf("Unix shell argv 必须精确为 [/bin/sh -c <cmdStr>]，不得依赖宿主 PATH: %v", cmd.Args)
 		}
+	}
+}
+
+func assertStartPreparedNullFreeStdio(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	if cmd.Stdin == nil {
+		t.Fatal("Start 前准备后 Stdin 仍为 nil，会触发 os.Open(os.DevNull)")
+	}
+	if _, ok := cmd.Stdin.(*os.File); ok {
+		t.Fatalf("Stdin 不得是 *os.File（包括 NUL//dev/null）: %T", cmd.Stdin)
+	}
+	raw, err := io.ReadAll(cmd.Stdin)
+	if err != nil || len(raw) != 0 {
+		t.Fatalf("Stdin 必须是立即 EOF 的空输入: raw=%q err=%v", raw, err)
+	}
+	for name, w := range map[string]io.Writer{"stdout": cmd.Stdout, "stderr": cmd.Stderr} {
+		if w == nil {
+			t.Fatalf("Start 前准备后 %s 仍为 nil，会打开 null 设备", name)
+		}
+		if _, ok := w.(*os.File); ok {
+			t.Fatalf("%s 不得是 *os.File（包括 NUL//dev/null）: %T", name, w)
+		}
+		probe := name + "-discard-probe"
+		if n, err := io.WriteString(w, probe); err != nil || n != len(probe) {
+			t.Fatalf("%s 丢弃 writer 不可用: n=%d err=%v", name, n, err)
+		}
+	}
+}
+
+// TestShellCmdStartAvoidsNullDevice — layer: contract, lane: routine。
+// 用必定失败的 Path 避免执行 shell；断言真正的 Start 边界已准备完整 nil stdio。
+func TestShellCmdStartAvoidsNullDevice(t *testing.T) {
+	cmd := buildShellCommand("echo must-not-execute")
+	cmd.Path = filepath.Join(t.TempDir(), "missing-shell")
+	if err := execsafe.Start(cmd); err == nil {
+		t.Fatal("缺失 shell 不应启动成功")
+	}
+	assertStartPreparedNullFreeStdio(t, cmd)
+	if cmd.Process != nil {
+		t.Fatal("失败启动不得暴露 shell 进程")
+	}
+}
+
+// TestWorkerProcessStartAvoidsNullDevice — layer: contract, lane: routine。
+// 缺失 worker 让 Start 必然失败；不会像递归启动真实 worker 那样遗留协议进程。
+func TestWorkerProcessStartAvoidsNullDevice(t *testing.T) {
+	cmd := newWorkerProcessCommand(filepath.Join(t.TempDir(), "missing-worker"))
+	if err := execsafe.Start(cmd); err == nil {
+		t.Fatal("缺失 worker 不应启动成功")
+	}
+	assertStartPreparedNullFreeStdio(t, cmd)
+	if cmd.Process != nil {
+		t.Fatal("失败启动不得暴露 worker 进程")
 	}
 }
 
