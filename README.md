@@ -46,7 +46,7 @@ Download the archive for your platform from [Releases](https://github.com/dotnet
 - macOS: `goalos-darwin-arm64.tar.gz`, `goalos-darwin-amd64.tar.gz`
 - Linux: `goalos-linux-amd64.tar.gz`, `goalos-linux-arm64.tar.gz`
 - Windows: `goalos-windows-amd64.zip`
-- Kylin Kylin V10 SP1: `goalos-kylin-v10-sp1-amd64.tar.gz` (outer archive name stays Kylin-specific; inner daemon/CLI are `goalos-daemon` and `goalos`)
+- Kylin Kylin V10 SP1: `goalos-kylin-v10-sp1-amd64.tar.gz` (outer archive name stays Kylin-specific; inner daemon/CLI are `goalos-daemon` and `goalos`; read the [execution-control guidance](#kylin-v10-sp1-execution-control) before launching)
 
 Every release archive contains `goalos-daemon` (`goalos-daemon.exe` on Windows), the CLI `goalos` (`goalos.exe` on Windows), and the complete `plugins/` tree (`plugins/<type>/<name>/plugin.json` plus its plugin binary). Windows plugin binaries on disk end in `.exe`, while `plugin.json` keeps an extensionless logical `binary` (for example `./plugin-shell`); the daemon resolves `.exe` on Windows and bare names on non-Windows platforms and never falls back to an extensionless lookalike file.
 
@@ -68,6 +68,43 @@ Expand-Archive -Path goalos-windows-amd64.zip -DestinationPath "$HOME\.goalos" -
 Alternatively, extract the archive anywhere and copy its `plugins/` contents into `~/.goalos/plugins/` while placing `goalos-daemon` and `goalos` on your `PATH`.
 
 Startup self-check is fail-closed and **never rewrites `plugin.json`**: any plugin with a missing/unreadable/corrupt manifest, missing binary, or signature mismatch fails startup with a specific reason, and zero valid plugins also abort startup. Reinstall a matching release archive (or rebuild plugins and update their signatures on the target OS) instead of editing signatures by hand. Automated release smoke tests use only a local fake OpenAI-compatible server (never a real model request) and never disable shell sandbox controls. Kylin V10 SP1 acceptance must be verified on a physical Kylin machine — Ubuntu runs or simulated lanes do not count as Kylin evidence.
+
+### Kylin V10 SP1 execution control (manual administrative choice)
+
+<a id="kylin-v10-sp1-execution-control"></a>
+
+On the recorded Kylin V10 SP1 amd64 test host, the reference `exec control=warning` setting left the daemon and both plugin executables waiting in `kysec_wait_for_authorize`, so that installation run failed. This is evidence from that host, not a claim that every Kylin host in warning mode blocks GoalOS. The separately validated test baseline is **`kylin_exectl_off_only_v1`**, and **it is not the system default**: only execution control changes from the recorded reference `warning` (`kysec_exectl=2`) to `off` (`kysec_exectl=0`); the other recorded settings stay at their reference values. The scoped prebuilt-archive smoke passed under that baseline with two plugins and no security labels applied.
+
+**Do not run `setstatus` if your unit, organization, or security policy prohibits this change. Stop and ask the responsible administrator or security owner.** This is a manual administrative choice, not an installer action.
+
+> **Risk:** `setstatus -p` changes a persistent, host-wide KYSEC setting; it is not a per-user, per-process, or temporary GoalOS exception. Turning execution control off removes KYSEC execution authorization checks for untrusted/new binaries and can affect other software. It persisted across one reboot in the recorded test. Use only trusted GoalOS artifacts, and restore the prior authorized setting when the approved need ends.
+
+To reproduce the validated baseline after obtaining authorization:
+
+```bash
+# 1. Record the active and persistent settings first.
+/usr/sbin/getstatus
+/usr/sbin/getstatus -p
+
+# 2. Change only execution control. Do not disable KYSEC as a whole.
+sudo /usr/sbin/setstatus -f exectl off -p
+
+# 3. Read both views back; both must report "exec control : off".
+/usr/sbin/getstatus
+/usr/sbin/getstatus -p
+```
+
+Do not apply `security.ksip` labels, disable any other security item, or treat this host setting as a GoalOS governance or plugin-sandbox setting. Other recorded fields are unchanged from the reference; that does not mean every protection is enabled.
+
+To restore the **recorded reference value** when its previous value was `warning`:
+
+```bash
+sudo /usr/sbin/setstatus -f exectl warning -p
+/usr/sbin/getstatus
+/usr/sbin/getstatus -p
+```
+
+Both readbacks must report `exec control : warning`. This command is not a universal restore of an arbitrary host's original state: if the prior authorized value differed, follow your administrator's record instead of blindly selecting `warning`. GoalOS execution after restoring warning mode is not promised by the exectl-off smoke result.
 
 ### Your First Goal
 

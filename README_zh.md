@@ -46,7 +46,7 @@ GoalOS 不是聊天机器人，不是 Workflow 引擎，不是 Agent 框架。�
 - macOS：`goalos-darwin-arm64.tar.gz`、`goalos-darwin-amd64.tar.gz`
 - Linux：`goalos-linux-amd64.tar.gz`、`goalos-linux-arm64.tar.gz`
 - Windows：`goalos-windows-amd64.zip`
-- 麒麟 Kylin V10 SP1：`goalos-kylin-v10-sp1-amd64.tar.gz`（外包名保留麒麟专用名；包内 daemon/CLI 名为 `goalos-daemon` 与 `goalos`）
+- 麒麟 Kylin V10 SP1：`goalos-kylin-v10-sp1-amd64.tar.gz`（外包名保留麒麟专用名；包内 daemon/CLI 名为 `goalos-daemon` 与 `goalos`；启动前请阅读[执行控制说明](#kylin-v10-sp1-execution-control)）
 
 每个发布归档都包含 `goalos-daemon`（Windows 为 `goalos-daemon.exe`）、CLI `goalos`（Windows 为 `goalos.exe`）以及完整的 `plugins/` 目录树（`plugins/<类型>/<名称>/plugin.json` 及对应插件二进制）。Windows 插件二进制文件带 `.exe` 后缀，而 `plugin.json` 中的 `binary` 保持无后缀逻辑名（如 `./plugin-shell`）；daemon 在 Windows 自动解析 `.exe`、在非 Windows 平台解析裸名，绝不回落到无后缀同名诱饵文件。
 
@@ -68,6 +68,43 @@ Expand-Archive -Path goalos-windows-amd64.zip -DestinationPath "$HOME\.goalos" -
 也可以先解压到任意目录，再把 `plugins/` 下的内容复制到 `~/.goalos/plugins/`，并将 `goalos-daemon` 与 `goalos` 放到 `PATH` 中。
 
 启动自检是 fail-closed 的，且**绝不会改写 `plugin.json`**：任何插件出现 manifest 缺失/不可读/解析失败、二进制缺失或签名不匹配，都会以具体原因拒绝启动；零有效插件同样拒绝启动。遇到此类失败应重新安装匹配的发布包（或在目标系统重新构建插件并更新签名），不要手工篡改签名。自动化发布冒烟只使用本地假 OpenAI 兼容服务（绝不发送真实模型请求），绝不关闭 shell 沙箱控制。麒麟 V10 SP1 信创验收必须在麒麟物理实机完成——Ubuntu 运行或模拟车道均不能冒充麒麟证据。
+
+### 麒麟 V10 SP1 执行控制（由管理员自行决定）
+
+<a id="kylin-v10-sp1-execution-control"></a>
+
+在已记录的麒麟 V10 SP1 amd64 测试机上，参考设置 `exec control=warning` 曾使 daemon 与两个插件可执行文件停留在 `kysec_wait_for_authorize`，因此该次安装运行失败。这只是该测试机的证据，不表示所有 warning 模式的麒麟机器都会阻断 GoalOS。另行验证的测试基线是 **`kylin_exectl_off_only_v1`**，**它不是系统默认设置**：只把执行控制从记录的参考值 `warning`（`kysec_exectl=2`）改为 `off`（`kysec_exectl=0`），其余已记录设置保持各自参考值。限定范围的预构建包冒烟在该基线上以两个插件通过，未打安全标签。
+
+**如果单位、组织或安全规定禁止此调整，不要执行 `setstatus`；停止操作并联系负责的管理员或安全负责人。** 这是管理员的手工选择，不是安装器会自动执行的动作。
+
+> **风险：** `setstatus -p` 修改的是持久化、全机范围的 KYSEC 设置，不是仅针对某个用户、某个进程或 GoalOS 的临时例外。关闭执行控制会移除 KYSEC 对不受信/新二进制的执行授权检查，并可能影响其他软件。记录中的该设置在一次重启后仍然保持。只运行可信来源的 GoalOS 产物；获授权的使用需要结束后，恢复此前获准的设置。
+
+获得授权后，按以下步骤复现该验证基线：
+
+```bash
+# 1. 先记录当前生效值和持久化值。
+/usr/sbin/getstatus
+/usr/sbin/getstatus -p
+
+# 2. 只调整执行控制；不要整体关闭 KYSEC。
+sudo /usr/sbin/setstatus -f exectl off -p
+
+# 3. 读回两个视图；两者都必须显示 "exec control : off"。
+/usr/sbin/getstatus
+/usr/sbin/getstatus -p
+```
+
+不要打 `security.ksip` 标签，不要关闭其他安全项，也不要把这个宿主安全设置误认为 GoalOS 治理或插件沙箱设置。其余记录字段只是与参考值一致，并不表示所有保护项都处于开启状态。
+
+如果此前记录的值是 `warning`，需要恢复该**参考默认值**时执行：
+
+```bash
+sudo /usr/sbin/setstatus -f exectl warning -p
+/usr/sbin/getstatus
+/usr/sbin/getstatus -p
+```
+
+两次读回都必须显示 `exec control : warning`。这不是任意机器“原始状态”的通用恢复命令：如果此前获准的值不同，应按管理员留下的记录恢复，不能盲目选择 `warning`。exectl-off 基线的冒烟通过不保证恢复 warning 后 GoalOS 仍能运行。
 
 ### 第一个目标
 
