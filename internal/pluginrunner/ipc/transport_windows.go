@@ -36,7 +36,7 @@ func NewWindowsTransport(conn net.Conn) *WindowsTransport {
 func DialPipe(ctx context.Context, pipeName string) (*WindowsTransport, error) {
 	// 骨架：拨号实现归任务 1.7 完成态（x/sys/windows 直写 CreateFileW）。
 	_ = ctx
-	return nil, fmt.Errorf("transport_windows.DialPipe: 骨架——实现归任务 1.7 完成态（x/sys/windows CreateFileW+SECURITY_IDENTIFICATION）")
+	return nil, ErrNotImplemented
 }
 
 // Send — 发送一帧（两行 HMAC 协议）。帧编码=protocol 层（encodeFrame，与 Unix 同语义）。

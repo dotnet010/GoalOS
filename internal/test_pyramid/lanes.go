@@ -424,18 +424,25 @@ func validateWorkflowsLanes(rootDir string, reg *Registry) error {
 		if err := walkYAMLRejectKey(doc, "continue-on-error"); err != nil {
 			return fmt.Errorf("windows-daily.yml forbids continue-on-error: %w", err)
 		}
-		if len(jobs) != 2 {
-			return fmt.Errorf("windows-daily.yml must contain exactly two jobs (%s and %s), found %d: %v", RoutineWindowsJobID, SpecializedJobID, len(jobs), sortedJobKeys(jobs))
+		if len(jobs) != 3 {
+			return fmt.Errorf("windows-daily.yml must contain exactly three jobs (%s, %s and %s), found %d: %v", RoutineWindowsJobID, ReleaseSmokeJobID, SpecializedJobID, len(jobs), sortedJobKeys(jobs))
 		}
 		routineJob, ok := jobs[RoutineWindowsJobID]
 		if !ok {
 			return fmt.Errorf("windows-daily.yml missing routine job %s", RoutineWindowsJobID)
+		}
+		releaseJob, ok := jobs[ReleaseSmokeJobID]
+		if !ok {
+			return fmt.Errorf("windows-daily.yml missing release install smoke job %s", ReleaseSmokeJobID)
 		}
 		specJob, ok := jobs[SpecializedJobID]
 		if !ok {
 			return fmt.Errorf("windows-daily.yml missing manual specialized job %s", SpecializedJobID)
 		}
 		if err := validateRoutineWindowsJob(routineJob); err != nil {
+			return err
+		}
+		if err := validateReleaseSmokeJob(releaseJob); err != nil {
 			return err
 		}
 		if err := validateSpecializedJob(specJob); err != nil {
@@ -611,6 +618,81 @@ func checkReadOnlyPermissions(v any, where string) error {
 func stepEnvAbsent(st map[string]any, where string) error {
 	if _, hasEnv := st["env"]; hasEnv {
 		return fmt.Errorf("%s step must not define env overrides (%s env kept clean)", where, where)
+	}
+	return nil
+}
+
+func validateReleaseSmokeJob(j workflowJobEntry) error {
+	where := "windows-daily job " + j.id
+	if ro := strOrEmpty(j.job["runs-on"]); ro != "ubuntu-latest" {
+		return fmt.Errorf("%s runs-on must be ubuntu-latest, got %v", where, ro)
+	}
+	timeoutMin, ok := asIntVal(j.job["timeout-minutes"])
+	if !ok || timeoutMin != 30 {
+		return fmt.Errorf("%s timeout-minutes must be 30, got %v", where, timeoutMin)
+	}
+	if err := checkReadOnlyPermissions(j.job["permissions"], where); err != nil {
+		return err
+	}
+	if _, hasIf := j.job["if"]; hasIf {
+		return fmt.Errorf("%s must run on push, schedule and workflow_dispatch (job-level if forbidden)", where)
+	}
+	if _, hasNeeds := j.job["needs"]; hasNeeds {
+		return fmt.Errorf("%s must not carry needs (release smoke must not be skipped via upstream result)", where)
+	}
+	for idx, st := range j.steps {
+		if _, hasIf := st["if"]; hasIf {
+			return fmt.Errorf("%s step #%d must execute unconditionally", where, idx)
+		}
+		if _, hasCOE := st["continue-on-error"]; hasCOE {
+			return fmt.Errorf("%s step #%d must not carry continue-on-error", where, idx)
+		}
+		if code, hasRun := stepRunCode(st); hasRun && strings.Contains(code, "|| true") {
+			return fmt.Errorf("%s step #%d uses forbidden '|| true'", where, idx)
+		}
+	}
+	if len(j.steps) != 6 {
+		return fmt.Errorf("%s must have exactly 6 unconditional steps (checkout, setup Go, bwrap prerequisite, design gate, package smoke, shell smoke), found %d", where, len(j.steps))
+	}
+	st0 := j.steps[0]
+	if uses := strOrEmpty(st0["uses"]); !strings.HasPrefix(uses, "actions/checkout@") {
+		return fmt.Errorf("%s step #0 must be actions/checkout, got %q", where, uses)
+	}
+	with0 := mapOrNil(st0["with"])
+	pc, pcOK := asBool(with0["persist-credentials"])
+	if !pcOK || pc {
+		return fmt.Errorf("%s checkout must set persist-credentials: false", where)
+	}
+	st1 := j.steps[1]
+	if uses := strOrEmpty(st1["uses"]); !strings.HasPrefix(uses, "actions/setup-go@") {
+		return fmt.Errorf("%s step #1 must be actions/setup-go, got %q", where, uses)
+	}
+	if gv := strOrEmpty(mapOrNil(st1["with"])["go-version-file"]); gv != "go.mod" {
+		return fmt.Errorf("%s setup-go must set go-version-file: go.mod, got %q", where, gv)
+	}
+	code2, hasRun2 := stepRunCode(j.steps[2])
+	if strOrEmpty(j.steps[2]["shell"]) != "bash" || !hasRun2 ||
+		!strings.Contains(code2, "sudo apt-get update") || !strings.Contains(code2, "sudo apt-get install -y bubblewrap") {
+		return fmt.Errorf("%s step #2 must install the bubblewrap prerequisite explicitly", where)
+	}
+	code3, hasRun3 := stepRunCode(j.steps[3])
+	if strOrEmpty(j.steps[3]["shell"]) != "bash" || !hasRun3 || strings.TrimSpace(code3) != "bash scripts/check_test_pyramid.sh" {
+		return fmt.Errorf("%s step #3 must run bash scripts/check_test_pyramid.sh", where)
+	}
+	for idx, name := range []string{"TestReleaseSmoke_(PackageLayoutAndSignatures|MissingPluginStartupFails|ZeroPluginStartupFails|BadSignatureStartupFails)", "TestReleaseSmoke_DaemonGoalShellExecution"} {
+		stepIndex := idx + 4
+		st := j.steps[stepIndex]
+		code, hasRun := stepRunCode(st)
+		if !hasRun || !strings.Contains(code, "go test") || !strings.Contains(code, name) {
+			return fmt.Errorf("%s step #%d must run exact release smoke test %s", where, stepIndex, name)
+		}
+		if !strings.Contains(code, "SKIP|FAIL") || !strings.Contains(code, "--- PASS:") {
+			return fmt.Errorf("%s step #%d must reject SKIP and require exact PASS markers", where, stepIndex)
+		}
+		env := mapOrNil(st["env"])
+		if enabled, ok := asString(env["GOALOS_RELEASE_SMOKE"]); !ok || enabled != "1" {
+			return fmt.Errorf("%s step #%d must explicitly set GOALOS_RELEASE_SMOKE=1", where, stepIndex)
+		}
 	}
 	return nil
 }

@@ -1034,3 +1034,12 @@ func TestPyramidCLISkipRegexPrintsOnlyRegexAndFailsClosed(t *testing.T) {
 		t.Fatal("CLI failure must explain reason on stderr")
 	}
 }
+
+func TestPyramidReleaseSmokeRequiresBwrapPrerequisite(t *testing.T) {
+	root := copyRealPyramidRepo(t)
+	replaceRepoFile(t, root, ".github/workflows/windows-daily.yml",
+		"          sudo apt-get install -y bubblewrap\n", "")
+	if err := ValidateAll(root); err == nil {
+		t.Fatal("移除 Ubuntu release smoke 的 bubblewrap 前置后，ValidateAll 必须失败")
+	}
+}

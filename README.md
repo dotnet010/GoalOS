@@ -41,13 +41,33 @@ Any feature that does not directly serve this chain should be removed.
 
 ### Install
 
-Download the binary for your platform from [Releases](https://github.com/dotnet010/GoalOS/releases).
+Download the archive for your platform from [Releases](https://github.com/dotnet010/GoalOS/releases):
+
+- macOS: `goalos-darwin-arm64.tar.gz`, `goalos-darwin-amd64.tar.gz`
+- Linux: `goalos-linux-amd64.tar.gz`, `goalos-linux-arm64.tar.gz`
+- Windows: `goalos-windows-amd64.zip`
+- Kylin Kylin V10 SP1: `goalos-kylin-v10-sp1-amd64.tar.gz` (outer archive name stays Kylin-specific; inner daemon/CLI are `goalos-daemon` and `goalos`)
+
+Every release archive contains `goalos-daemon` (`goalos-daemon.exe` on Windows), the CLI `goalos` (`goalos.exe` on Windows), and the complete `plugins/` tree (`plugins/<type>/<name>/plugin.json` plus its plugin binary). Windows plugin binaries on disk end in `.exe`, while `plugin.json` keeps an extensionless logical `binary` (for example `./plugin-shell`); the daemon resolves `.exe` on Windows and bare names on non-Windows platforms and never falls back to an extensionless lookalike file.
+
+Extract directly into `~/.goalos` so packaged `plugins/` land in the daemon's default plugin root `~/.goalos/plugins`:
 
 ```bash
-# macOS/Linux
-tar xzf goalos-<os>-<arch>.tar.gz
-./goalos-daemon &
+# Linux / macOS (substitute your archive name; Kylin: goalos-kylin-v10-sp1-amd64.tar.gz)
+mkdir -p ~/.goalos
+tar xzf goalos-linux-amd64.tar.gz -C ~/.goalos
+~/.goalos/goalos-daemon &
 ```
+
+```powershell
+# Windows PowerShell
+Expand-Archive -Path goalos-windows-amd64.zip -DestinationPath "$HOME\.goalos" -Force
+& "$HOME\.goalos\goalos-daemon.exe"
+```
+
+Alternatively, extract the archive anywhere and copy its `plugins/` contents into `~/.goalos/plugins/` while placing `goalos-daemon` and `goalos` on your `PATH`.
+
+Startup self-check is fail-closed and **never rewrites `plugin.json`**: any plugin with a missing/unreadable/corrupt manifest, missing binary, or signature mismatch fails startup with a specific reason, and zero valid plugins also abort startup. Reinstall a matching release archive (or rebuild plugins and update their signatures on the target OS) instead of editing signatures by hand. Automated release smoke tests use only a local fake OpenAI-compatible server (never a real model request) and never disable shell sandbox controls. Kylin V10 SP1 acceptance must be verified on a physical Kylin machine — Ubuntu runs or simulated lanes do not count as Kylin evidence.
 
 ### Your First Goal
 
@@ -182,7 +202,19 @@ git clone https://github.com/dotnet010/GoalOS.git
 cd GoalOS
 go build -o goalos-daemon ./cmd/goalos/
 go build -o goalos-cli ./cmd/goalos-cli/
+
+# Host plugin binaries + fail-closed host signature refresh
+# (go run scripts/update_plugin_signatures.go with no flags defaults to -root plugins -goos <host>)
+make build-plugins
+
+# Complete release archives with staged plugins and exact final-byte signatures -> ./dist
+make release-artifacts
+# Equivalent direct invocation / single-target build:
+# bash scripts/build_release_artifacts.sh --out dist
+# bash scripts/build_release_artifacts.sh --out dist --target windows/amd64 --target linux/amd64 --target kylin
 ```
+
+Release-layer smoke tests in `internal/releasecheck` are gated by `GOALOS_RELEASE_SMOKE=1` (default off): ordinary `make ci` records `SKIP` for them (never `PASS`). CI release smoke lanes in `windows-daily.yml` (`release-smoke-linux` plus the Windows smoke steps) set `GOALOS_RELEASE_SMOKE=1` and fail on any `SKIP` or `FAIL`. They build packages through `scripts/build_release_artifacts.sh`, extract only packaged files into an isolated `HOME` with no source checkout or Go toolchain on `PATH`, check exactly 2 discovered plugins, and drive one fake-model goal that must produce a real shell output file; missing-plugin, zero-plugin, and bad-signature cases must fail daemon startup.
 
 ## Documentation
 

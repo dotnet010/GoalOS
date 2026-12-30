@@ -5,15 +5,18 @@
 package releasecheck
 
 import (
-	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
+	"sort"
 	"strings"
+
+	"github.com/goalos/goalos/internal/pluginrunner"
 )
 
 // CheckResult 是单次检查的结果。
@@ -120,42 +123,124 @@ func checkTestConfigNotInGit(repoRoot string) CheckResult {
 	return CheckResult{Name: "test-config-git", Passed: true, Detail: "测试配置文件已保护"}
 }
 
-// checkPluginSignatures 插件二进制签名与 plugin.json 一致。
+// releaseCandidatePluginDirs 返回 pluginsDir 下预期的插件目录（类型子目录 + 非类型直接子目录），
+// 用于检出「插件目录存在但 plugin.json 缺失」的静默漏检。
+func releaseCandidatePluginDirs(pluginsDir string) []string {
+	entries, err := os.ReadDir(pluginsDir)
+	if err != nil {
+		return nil
+	}
+	typeNames := map[string]bool{"capability": true, "agent": true, "channel": true}
+	seen := map[string]bool{}
+	var dirs []string
+	add := func(p string) {
+		c := filepath.Clean(p)
+		if !seen[c] {
+			seen[c] = true
+			dirs = append(dirs, c)
+		}
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if typeNames[e.Name()] {
+			subs, err := os.ReadDir(filepath.Join(pluginsDir, e.Name()))
+			if err != nil {
+				continue
+			}
+			for _, se := range subs {
+				if se.IsDir() {
+					add(filepath.Join(pluginsDir, e.Name(), se.Name()))
+				}
+			}
+			continue
+		}
+		add(filepath.Join(pluginsDir, e.Name()))
+	}
+	return dirs
+}
+
+// checkPluginSignatures 插件二进制签名与 plugin.json 一致（fail-closed）。
+// 与 pluginrunner 共用 ResolveBinary（Windows .exe、不回落裸名诱饵、IsLocal、常规文件）和 VerifySignature
+// （Ed25519 / SHA256）。任何 manifest 读取/解析/字段/二进制/签名问题或零 manifest 均为 Passed=false。
 func checkPluginSignatures(pluginsDir string) CheckResult {
 	var failures []string
-	filepath.Walk(pluginsDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || filepath.Base(path) != "plugin.json" {
-			return nil
-		}
-		data, err := os.ReadFile(path)
+	manifestSet := map[string]bool{}
+
+	for _, dir := range releaseCandidatePluginDirs(pluginsDir) {
+		manifestSet[filepath.Join(dir, "plugin.json")] = true
+	}
+
+	walkErr := filepath.WalkDir(pluginsDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: walk error: %v", path, err))
 			return nil
 		}
-		var m struct {
-			Signature string `json:"signature"`
-			Binary    string `json:"binary"`
-		}
-		if json.Unmarshal(data, &m) != nil || m.Signature == "" || m.Binary == "" {
+		if d.IsDir() || d.Name() != "plugin.json" {
 			return nil
 		}
-		binaryPath := filepath.Join(filepath.Dir(path), filepath.Base(m.Binary))
-		binaryData, err := os.ReadFile(binaryPath)
-		if err != nil && runtime.GOOS == "windows" {
-			// Windows 构建产物带 .exe 后缀（manifest 保持跨平台名）
-			binaryData, err = os.ReadFile(binaryPath + ".exe")
-		}
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: binary not found: %s", filepath.Dir(path), m.Binary))
-			return nil
-		}
-		actual := fmt.Sprintf("sha256:%x", sha256.Sum256(binaryData))
-		if actual != m.Signature {
-			failures = append(failures, fmt.Sprintf("%s: signature mismatch. expected=%s actual=%s",
-				filepath.Base(filepath.Dir(path)), m.Signature, actual))
-		}
+		manifestSet[path] = true
 		return nil
 	})
-	if len(failures) > 0 {
+	if walkErr != nil {
+		failures = append(failures, fmt.Sprintf("walk %s failed: %v", pluginsDir, walkErr))
+	}
+
+	manifestPaths := make([]string, 0, len(manifestSet))
+	for p := range manifestSet {
+		manifestPaths = append(manifestPaths, p)
+	}
+	sort.Strings(manifestPaths)
+
+	if len(manifestPaths) == 0 {
+		return CheckResult{Name: "plugin-signatures", Passed: false,
+			Detail: fmt.Sprintf("no plugin.json manifests found under %s (zero-plugin release forbidden)", pluginsDir)}
+	}
+
+	checkedCount := 0
+	for _, manifestPath := range manifestPaths {
+		dir := filepath.Dir(manifestPath)
+		data, err := os.ReadFile(manifestPath)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: manifest read failed: %v", dir, err))
+			continue
+		}
+		var m struct {
+			Name      string `json:"name"`
+			Type      string `json:"type"`
+			Signature string `json:"signature"`
+			PublicKey string `json:"public_key"`
+			Binary    string `json:"binary"`
+		}
+		if err := json.Unmarshal(data, &m); err != nil {
+			failures = append(failures, fmt.Sprintf("%s: manifest parse failed: %v", dir, err))
+			continue
+		}
+		if m.Name == "" || m.Type == "" || m.Binary == "" || m.Signature == "" {
+			failures = append(failures, fmt.Sprintf("%s: manifest missing field: name=%q type=%q binary=%q signature_empty=%t", dir, m.Name, m.Type, m.Binary, m.Signature == ""))
+			continue
+		}
+		binaryPath, berr := pluginrunner.ResolveBinary(dir, m.Binary)
+		if berr != nil {
+			if errors.Is(berr, fs.ErrNotExist) || strings.Contains(berr.Error(), "binary not found") {
+				failures = append(failures, fmt.Sprintf("%s: binary not found: %s (%v)", dir, m.Binary, berr))
+			} else {
+				failures = append(failures, fmt.Sprintf("%s: binary invalid (not local or not regular): %v", dir, berr))
+			}
+			continue
+		}
+		if verr := pluginrunner.VerifySignature(binaryPath, m.Signature, m.PublicKey); verr != nil {
+			failures = append(failures, fmt.Sprintf("%s: signature mismatch: %v", filepath.Base(dir), verr))
+			continue
+		}
+		checkedCount++
+	}
+
+	if checkedCount == 0 || len(failures) > 0 {
+		if len(failures) == 0 {
+			failures = append(failures, "zero valid plugin signatures verified")
+		}
 		return CheckResult{Name: "plugin-signatures", Passed: false,
 			Detail: strings.Join(failures, "\n")}
 	}

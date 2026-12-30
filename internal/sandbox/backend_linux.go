@@ -20,7 +20,7 @@ func (b *LinuxBackend) Execute(ctx context.Context, cmd *CommandSpec, profile Co
 		return nil, fmt.Errorf("linux backend: CompiledProfile 零值非法（R-1106）——必须经 sandbox.Compile() 产出")
 	}
 	// 骨架：现代 Linux 收口实现归 5.4 完成态（与信创后端共用 BPF 核心+namespace 策略分层）。
-	return nil, fmt.Errorf("linux backend: 骨架——实现归任务 5.4 完成态（现代 Linux 收口）")
+	return nil, ErrNotImplemented
 }
 
 // Close — 后端关闭（幂等）。

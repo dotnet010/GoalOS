@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/goalos/goalos/internal/sandbox"
@@ -44,5 +45,24 @@ func TestExecutorDarwin_SeatbeltProfileValid(t *testing.T) {
 	}
 	if _, err := exec.Command("/usr/bin/sandbox-exec", "-f", badPath, "/usr/bin/true").CombinedOutput(); err == nil {
 		t.Fatal("负向对照失效：非法 filter (deny fork) 未被拒绝——本测试无牙")
+	}
+}
+
+// TestExecutorDarwin_ShellExecutionFailsClosed — layer: contract, lane: routine。
+// 在没有可靠内核级进程树 containment 前，shell 不得依赖 PPID 快照或可伪造 marker 运行。
+func TestExecutorDarwin_ShellExecutionFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	proc, err := startSandboxedPlugin(ExecConfig{WorkDir: dir, TmpDir: dir, BinaryPath: "/bin/sh"}, "", true)
+	if err == nil {
+		if proc != nil {
+			proc.finish()
+		}
+		t.Fatal("Darwin shell 在可靠进程树 containment 缺失时必须 fail-closed")
+	}
+	if proc != nil {
+		t.Fatal("拒绝 shell 时不得返回部分进程句柄")
+	}
+	if !strings.Contains(err.Error(), "not supported") || !strings.Contains(err.Error(), "containment") {
+		t.Fatalf("Darwin shell 拒绝原因不明确: %v", err)
 	}
 }

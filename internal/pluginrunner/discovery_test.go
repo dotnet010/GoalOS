@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/goalos/goalos/internal/pluginrunner"
@@ -15,11 +17,19 @@ func TestDiscover(t *testing.T) {
 
 	// 创建 capability/shell/ 目录和 plugin.json
 	pluginDir := filepath.Join(dir, "capability", "shell")
-	os.MkdirAll(pluginDir, 0755)
+	if err := os.MkdirAll(pluginDir, 0755); err != nil {
+		t.Fatal(err)
+	}
 
-	// 创建虚拟 binary 并计算 SHA256
+	// manifest binary 保持跨平台逻辑名 ./shell-executor；Windows 实际产物为 .exe。
 	testBinary := []byte("fake-test-binary-for-discovery")
-	os.WriteFile(filepath.Join(pluginDir, "shell-executor"), testBinary, 0755)
+	onDiskBinary := "shell-executor"
+	if runtime.GOOS == "windows" {
+		onDiskBinary = "shell-executor.exe"
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, onDiskBinary), testBinary, 0755); err != nil {
+		t.Fatal(err)
+	}
 	hash := sha256Hex(testBinary)
 
 	manifest := fmt.Sprintf(`{
@@ -31,7 +41,9 @@ func TestDiscover(t *testing.T) {
 		"declared_capabilities": ["shell.execute"],
 		"description": "Shell 命令执行器"
 	}`, hash)
-	os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(manifest), 0644)
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(manifest), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	plugins, err := pluginrunner.Discover(dir)
 	if err != nil {
@@ -45,6 +57,12 @@ func TestDiscover(t *testing.T) {
 	}
 	if plugins[0].Manifest.Type != "capability" {
 		t.Errorf("expected capability, got %s", plugins[0].Manifest.Type)
+	}
+	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(plugins[0].BinaryPath), "shell-executor.exe") {
+		t.Errorf("expected Windows BinaryPath to resolve to .exe artifact, got %s", plugins[0].BinaryPath)
+	}
+	if runtime.GOOS != "windows" && filepath.Base(plugins[0].BinaryPath) != "shell-executor" {
+		t.Errorf("expected non-Windows BinaryPath to be bare shell-executor, got %s", plugins[0].BinaryPath)
 	}
 }
 

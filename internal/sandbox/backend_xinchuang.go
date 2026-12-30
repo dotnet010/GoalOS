@@ -25,7 +25,7 @@ func (b *XinchuangBackend) Execute(ctx context.Context, cmd *CommandSpec, profil
 		return nil, fmt.Errorf("xinchuang backend: CompiledProfile 零值非法（R-1106）——必须经 sandbox.Compile() 产出")
 	}
 	// 骨架：seccomp BPF+mount namespace 隔离实现归 5.15（信创 I4 主路径+seccomp-only 硬化）。
-	return nil, fmt.Errorf("xinchuang backend: 骨架——实现归任务 5.15（R-1087 信创 I4 主路径+seccomp-only 硬化）")
+	return nil, ErrNotImplemented
 }
 
 // Close — 后端关闭（幂等）。

@@ -15,23 +15,25 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
 // PluginManifest 是 plugin.json 的结构。
 type PluginManifest struct {
-	Name                  string   `json:"name"`
-	Type                  string   `json:"type"` // "capability"|"agent"|"channel"
-	Version               string   `json:"version"`
-	Signature             string   `json:"signature"`              // hex: Ed25519签名
-	PublicKey             string   `json:"public_key,omitempty"`   // base64: Ed25519公钥（v0.3.0）
-	Binary                string   `json:"binary"`                // 可执行文件路径（相对于 manifest 目录）
-	DeclaredCapabilities  []string `json:"declared_capabilities"` // 声明提供的 Capability
-	Description           string   `json:"description"`
+	Name                 string   `json:"name"`
+	Type                 string   `json:"type"` // "capability"|"agent"|"channel"
+	Version              string   `json:"version"`
+	Signature            string   `json:"signature"`             // hex: Ed25519签名
+	PublicKey            string   `json:"public_key,omitempty"`  // base64: Ed25519公钥（v0.3.0）
+	Binary               string   `json:"binary"`                // 可执行文件路径（相对于 manifest 目录）
+	DeclaredCapabilities []string `json:"declared_capabilities"` // 声明提供的 Capability
+	Description          string   `json:"description"`
 	// NetworkAllowlist 网络出站白名单（08 §8.2 示例字段——端点族=签发决策行 3L/3P
 	// 网域分流的生产者数据源（R-1645-2——D-2 断点闭合：此前有消费者零生产者））
-	NetworkAllowlist      []string `json:"network_allowlist,omitempty"`
+	NetworkAllowlist []string `json:"network_allowlist,omitempty"`
 }
 
 // DiscoveredPlugin 是已发现的 Plugin。
@@ -86,8 +88,9 @@ func Discover(pluginsDir string) ([]DiscoveredPlugin, error) {
 				continue
 			}
 
-			binaryPath := filepath.Join(pluginDir, manifest.Binary)
-			if _, err := os.Stat(binaryPath); os.IsNotExist(err) {
+			binaryPath, err := ResolveBinary(pluginDir, manifest.Binary)
+			if err != nil {
+				log.Printf("[PluginRunner] binary rejected for %s: %v", manifest.Name, err)
 				continue
 			}
 
@@ -110,6 +113,56 @@ func Discover(pluginsDir string) ([]DiscoveredPlugin, error) {
 	}
 
 	return plugins, nil
+}
+
+// ResolveBinary 按当前宿主 GOOS 解析 manifest.binary 对应的插件二进制绝对/相对路径。
+// Windows：manifest 逻辑 binary 保持无后缀，解析到 .exe（若 binary 已带 .exe 不重复追加），
+// 绝不回落无后缀同名诱饵文件；非 Windows：仅解析裸名，不回落 .exe 兄弟文件。
+// 要求 binary 满足 filepath.IsLocal 不逃逸出 pluginDir，且目标存在并为常规文件（IsRegular）。
+func ResolveBinary(pluginDir, binary string) (string, error) {
+	return ResolveBinaryForGOOS(pluginDir, binary, runtime.GOOS)
+}
+
+// ResolveBinaryForGOOS 与 ResolveBinary 规则一致，但显式指定目标 GOOS（供跨目标发布校验/打包复用同一规则）。
+func ResolveBinaryForGOOS(pluginDir, binary, targetGOOS string) (string, error) {
+	if targetGOOS == "" {
+		return "", fmt.Errorf("target goos is empty")
+	}
+	if binary == "" {
+		return "", fmt.Errorf("binary path is not local (empty): %q", binary)
+	}
+	cleanSlash := path.Clean(strings.ReplaceAll(binary, "\\", "/"))
+	if cleanSlash == "." || cleanSlash == ".." || strings.HasPrefix(cleanSlash, "../") || strings.HasPrefix(cleanSlash, "/") {
+		return "", fmt.Errorf("binary path is not local: %q", binary)
+	}
+	if !filepath.IsLocal(filepath.FromSlash(cleanSlash)) || (len(cleanSlash) >= 2 && cleanSlash[1] == ':') {
+		return "", fmt.Errorf("binary path is not local: %q", binary)
+	}
+	cleanBin := filepath.FromSlash(cleanSlash)
+	if targetGOOS == "windows" && !strings.HasSuffix(strings.ToLower(cleanBin), ".exe") {
+		cleanBin += ".exe"
+	}
+	candidate := filepath.Join(pluginDir, cleanBin)
+	rel, err := filepath.Rel(pluginDir, candidate)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("binary path is not local to plugin dir: %q", binary)
+	}
+	info, err := os.Stat(candidate)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("binary not found: %s (%w)", candidate, err)
+		}
+		return "", fmt.Errorf("stat binary %s: %w", candidate, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("binary is not a regular file: %s", candidate)
+	}
+	return candidate, nil
+}
+
+// VerifySignature 校验二进制签名（Ed25519 公钥签名优先，SHA256 兼容降级），供 healthcheck / releasecheck 复用同一规则。
+func VerifySignature(binaryPath, expected string, publicKey string) error {
+	return verifySignature(binaryPath, expected, publicKey)
 }
 
 // verifySignature 验证 binary 文件的签名。

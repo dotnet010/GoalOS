@@ -122,7 +122,7 @@ func Apply(profile *Profile) error {
 	insns := buildBPF(profile)
 	prog := &seccompProg{Len: uint16(len(insns)), insns: insns}
 
-	const prSetNoNewPrivs = 36
+	const prSetNoNewPrivs = 38
 	if _, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0); errno != 0 {
 		return fmt.Errorf("seccomp: prctl(PR_SET_NO_NEW_PRIVS): %v", errno)
 	}
@@ -163,7 +163,9 @@ func buildBPF(profile *Profile) []seccompInstr {
 	}
 	allowedNums := make([]uint32, 0)
 	for _, name := range profile.AllowedSyscalls {
-		if sysNo, ok := syscallMap[name]; ok && sysNo != 0 {
+		// x86_64 的 read 合法编号就是 0；不能用非零判断过滤它。
+		// ARM64 映射仍以 0 表示不支持的 syscall，故只对 x86_64 read 特判。
+		if sysNo, ok := syscallMap[name]; ok && (sysNo != 0 || (arch == auditArchX8664 && name == "read")) {
 			allowedNums = append(allowedNums, sysNo)
 		}
 	}

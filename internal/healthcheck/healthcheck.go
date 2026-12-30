@@ -4,26 +4,27 @@ package healthcheck
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/goalos/goalos/internal/config"
+	"github.com/goalos/goalos/internal/pluginrunner"
 )
 
 // Result 是单项检查结果。
 type Result struct {
-	Name       string        // 检查项名称
-	Passed     bool          // 是否通过
-	Message    string        // 结果描述
-	Suggestion string        // 用户可操作的修复建议。仅失败时有值
-	CanAutoFix bool          // 系统是否能自动修复（v0.1.1）
-	AutoFix    func() error  // 自动修复函数。CanAutoFix=true 时调用
+	Name       string       // 检查项名称
+	Passed     bool         // 是否通过
+	Message    string       // 结果描述
+	Suggestion string       // 用户可操作的修复建议。仅失败时有值
+	CanAutoFix bool         // 系统是否能自动修复（v0.1.1）
+	AutoFix    func() error // 自动修复函数。CanAutoFix=true 时调用
 }
 
 // RunAll 执行全部启动自检。返回所有结果（含通过和失败）。
@@ -43,7 +44,9 @@ func RunAll(cfg *config.Config, pluginsDir string) []Result {
 // HasErrors 是否有任何检查未通过。
 func HasErrors(results []Result) bool {
 	for _, r := range results {
-		if !r.Passed { return true }
+		if !r.Passed {
+			return true
+		}
 	}
 	return false
 }
@@ -60,7 +63,9 @@ func Report(results []Result) string {
 	for _, r := range results {
 		if r.Passed {
 			marker := "✅"
-			if r.CanAutoFix { marker = "🔧" }
+			if r.CanAutoFix {
+				marker = "🔧"
+			}
 			b.WriteString(fmt.Sprintf("  %s %s: %s\n", marker, r.Name, r.Message))
 			passed++
 		} else {
@@ -79,7 +84,7 @@ func Report(results []Result) string {
 func checkPort(port int) Result {
 	if port < 1 || port > 65535 {
 		return Result{Name: "端口检查", Passed: false,
-			Message: fmt.Sprintf("端口 %d 不在有效范围 (1-65535)", port),
+			Message:    fmt.Sprintf("端口 %d 不在有效范围 (1-65535)", port),
 			Suggestion: "修改 daemon.yaml 中 daemon.port 为有效值，如 18920"}
 	}
 	return Result{Name: "端口检查", Passed: true,
@@ -88,8 +93,12 @@ func checkPort(port int) Result {
 
 func checkLLMConfig(cfg *config.Config) Result {
 	var issues []string
-	if cfg.LLM.Model == "" { issues = append(issues, "model 未设置") }
-	if cfg.LLM.APIKey == "" && cfg.LLM.APIKeyEnv == "" { issues = append(issues, "api_key 未设置") }
+	if cfg.LLM.Model == "" {
+		issues = append(issues, "model 未设置")
+	}
+	if cfg.LLM.APIKey == "" && cfg.LLM.APIKeyEnv == "" {
+		issues = append(issues, "api_key 未设置")
+	}
 	if len(issues) > 0 {
 		return Result{Name: "LLM 配置", Passed: false,
 			Message:    strings.Join(issues, "; "),
@@ -125,24 +134,80 @@ func checkLLMConnectivity(cfg *config.Config) Result {
 		Message: fmt.Sprintf("端点 %s 可达", cfg.LLM.BaseURL)}
 }
 
-func checkPluginDir(dir string) Result {
-	entries, err := os.ReadDir(dir)
+func isPluginTypeName(name string) bool {
+	switch name {
+	case "capability", "agent", "channel":
+		return true
+	default:
+		return false
+	}
+}
+
+// candidatePluginDirs 枚举 pluginsDir 下的候选插件目录。
+// 兼容两种入参布局：plugins 根目录（含 capability/agent/channel 类型子目录）与
+// cmd/goalos/main.go 传入的类型目录（~/.goalos/plugins/capability）。
+// 候选插件子目录即使没有 plugin.json 也计入候选，由后续检查给出具体失败原因（fail-closed，不静默跳过）。
+func candidatePluginDirs(pluginsDir string) ([]string, error) {
+	entries, err := os.ReadDir(pluginsDir)
 	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var dirs []string
+	add := func(p string) {
+		c := filepath.Clean(p)
+		if !seen[c] {
+			seen[c] = true
+			dirs = append(dirs, c)
+		}
+	}
+	var typeReadErrs []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if isPluginTypeName(e.Name()) {
+			tdir := filepath.Join(pluginsDir, e.Name())
+			subs, serr := os.ReadDir(tdir)
+			if serr != nil {
+				typeReadErrs = append(typeReadErrs, fmt.Sprintf("%s: %v", tdir, serr))
+				continue
+			}
+			for _, se := range subs {
+				if se.IsDir() {
+					add(filepath.Join(tdir, se.Name()))
+				}
+			}
+			continue
+		}
+		add(filepath.Join(pluginsDir, e.Name()))
+	}
+	sort.Strings(dirs)
+	if len(typeReadErrs) > 0 {
+		return dirs, fmt.Errorf("type directory read failure: %s", strings.Join(typeReadErrs, "; "))
+	}
+	return dirs, nil
+}
+
+func checkPluginDir(dir string) Result {
+	candidates, err := candidatePluginDirs(dir)
+	if err != nil && len(candidates) == 0 {
 		return Result{Name: "插件目录", Passed: false,
 			Message:    fmt.Sprintf("无法读取 %s: %v", dir, err),
 			Suggestion: "确保 ~/.goalos/plugins/ 目录存在且可读"}
 	}
-	count := 0
-	for _, e := range entries {
-		if e.IsDir() { count++ }
-	}
-	if count == 0 {
+	if len(candidates) == 0 {
 		return Result{Name: "插件目录", Passed: false,
-			Message:    fmt.Sprintf("%s 中未发现插件", dir),
-			Suggestion: "将插件放入 ~/.goalos/plugins/capability/ 目录"}
+			Message:    fmt.Sprintf("%s 中未发现插件 (0 plugin directories found, zero valid plugins)", dir),
+			Suggestion: "将插件安装到 ~/.goalos/plugins/capability/<plugin>/ 目录（含 plugin.json 与二进制）"}
+	}
+	if err != nil {
+		return Result{Name: "插件目录", Passed: false,
+			Message:    fmt.Sprintf("插件目录 %s 读取不完整: %v", dir, err),
+			Suggestion: "检查 ~/.goalos/plugins/ 下类型子目录权限"}
 	}
 	return Result{Name: "插件目录", Passed: true,
-		Message: fmt.Sprintf("发现 %d 个插件", count)}
+		Message: fmt.Sprintf("发现 %d 个插件目录", len(candidates))}
 }
 
 func checkDiskSpace() Result {
@@ -163,49 +228,125 @@ func checkDiskSpace() Result {
 		Message: "✅ 磁盘可写"}
 }
 
-// checkPluginSignatures 检查所有插件签名，不匹配时自动修复（v0.1.1）。
+// checkPluginSignatures 检查所有插件 manifest、二进制存在性与签名有效性（只读，绝不改写 plugin.json）。
+// 任一插件 manifest 读取/解析失败、缺必填字段、二进制缺失/非普通文件/非 local、签名不匹配，或零有效插件，
+// 均返回 Passed=false 的具体原因且 CanAutoFix=false。二进制路径与签名规则与 pluginrunner 共用。
 func checkPluginSignatures(pluginsDir string) []Result {
-	entries, err := os.ReadDir(pluginsDir)
-	if err != nil { return nil }
+	candidates, scanErr := candidatePluginDirs(pluginsDir)
 	var results []Result
-	for _, e := range entries {
-		if !e.IsDir() { continue }
-		pluginDir := pluginsDir + "/" + e.Name()
-		manifestPath := pluginDir + "/plugin.json"
-		data, err := os.ReadFile(manifestPath)
-		if err != nil { continue }
-		var m struct {
-			Signature string `json:"signature"`
-			Binary    string `json:"binary"`
-			Name      string `json:"name"`
-		}
-		if json.Unmarshal(data, &m) != nil || m.Signature == "" || m.Binary == "" { continue }
-		binaryPath := pluginDir + "/" + filepath.Base(m.Binary)
-		binaryData, err := os.ReadFile(binaryPath)
-		if err != nil { continue }
-		actual := fmt.Sprintf("sha256:%x", sha256.Sum256(binaryData))
-		if actual == m.Signature { continue }
-
-		name := m.Name
-		if name == "" { name = e.Name() }
+	if scanErr != nil {
 		results = append(results, Result{
-			Name:    fmt.Sprintf("插件签名 (%s)", name),
-			Passed:  false,
-			Message: "签名过期。已自动更新",
-			Suggestion: "",
-			CanAutoFix: true,
-			AutoFix: func() error {
-				newContent := strings.Replace(string(data), m.Signature, actual, 1)
-				return os.WriteFile(manifestPath, []byte(newContent), 0644)
-			},
+			Name:       "插件签名 (目录扫描)",
+			Passed:     false,
+			Message:    fmt.Sprintf("manifest read failed: 插件目录扫描失败: %v", scanErr),
+			Suggestion: "检查 ~/.goalos/plugins/ 目录结构与权限",
+			CanAutoFix: false,
 		})
-		// 立即执行自动修复
-		if results[len(results)-1].AutoFix != nil {
-			if err := results[len(results)-1].AutoFix(); err == nil {
-				results[len(results)-1].Passed = true
-				results[len(results)-1].Message = fmt.Sprintf("签名已自动更新 (%s)", actual[:20]+"...")
-			}
+	}
+
+	validCount := 0
+	for _, pluginDir := range candidates {
+		dirLabel := filepath.Base(pluginDir)
+		manifestPath := filepath.Join(pluginDir, "plugin.json")
+		data, err := os.ReadFile(manifestPath)
+		if err != nil {
+			results = append(results, Result{
+				Name:       fmt.Sprintf("插件签名 (%s)", dirLabel),
+				Passed:     false,
+				Message:    fmt.Sprintf("manifest read failed: 读取 %s 失败: %v", manifestPath, err),
+				Suggestion: "确保插件目录包含可读 plugin.json（重新安装完整发布包）",
+				CanAutoFix: false,
+			})
+			continue
 		}
+		var m struct {
+			Name      string `json:"name"`
+			Type      string `json:"type"`
+			Signature string `json:"signature"`
+			PublicKey string `json:"public_key"`
+			Binary    string `json:"binary"`
+		}
+		if err := json.Unmarshal(data, &m); err != nil {
+			results = append(results, Result{
+				Name:       fmt.Sprintf("插件签名 (%s)", dirLabel),
+				Passed:     false,
+				Message:    fmt.Sprintf("manifest parse failed: plugin.json 解析失败 (%s): %v", manifestPath, err),
+				Suggestion: "修复或重新安装损坏的 plugin.json（healthcheck 不会自动改写）",
+				CanAutoFix: false,
+			})
+			continue
+		}
+		name := m.Name
+		if name == "" {
+			name = dirLabel
+		}
+		var missing []string
+		if m.Name == "" {
+			missing = append(missing, "name")
+		}
+		if m.Type == "" {
+			missing = append(missing, "type")
+		}
+		if m.Binary == "" {
+			missing = append(missing, "binary")
+		}
+		if m.Signature == "" {
+			missing = append(missing, "signature")
+		}
+		if len(missing) > 0 {
+			results = append(results, Result{
+				Name:       fmt.Sprintf("插件签名 (%s)", name),
+				Passed:     false,
+				Message:    fmt.Sprintf("manifest missing field: plugin.json 缺少必填字段: %s", strings.Join(missing, ", ")),
+				Suggestion: "使用完整插件 plugin.json（含 name/type/binary/signature）",
+				CanAutoFix: false,
+			})
+			continue
+		}
+
+		binaryPath, berr := pluginrunner.ResolveBinary(pluginDir, m.Binary)
+		if berr != nil {
+			msg := fmt.Sprintf("binary invalid: 插件 %s 二进制路径无效 (%s): %v", name, m.Binary, berr)
+			if strings.Contains(berr.Error(), "binary not found") || os.IsNotExist(berr) {
+				msg = fmt.Sprintf("binary not found: 插件 %s 缺少二进制文件 %s（解析于 %s，err=%v）", name, m.Binary, pluginDir, berr)
+			}
+			results = append(results, Result{
+				Name:       fmt.Sprintf("插件签名 (%s)", name),
+				Passed:     false,
+				Message:    msg,
+				Suggestion: "重新安装匹配当前平台的发布包（Windows 需 .exe 插件二进制）",
+				CanAutoFix: false,
+			})
+			continue
+		}
+		if err := pluginrunner.VerifySignature(binaryPath, m.Signature, m.PublicKey); err != nil {
+			results = append(results, Result{
+				Name:       fmt.Sprintf("插件签名 (%s)", name),
+				Passed:     false,
+				Message:    fmt.Sprintf("signature mismatch: 插件 %s 签名不匹配 (%s): %v — 未改写 plugin.json", name, m.Binary, err),
+				Suggestion: "重新安装与 plugin.json 匹配的插件包；切勿用篡改或签名不一致的二进制",
+				CanAutoFix: false,
+			})
+			continue
+		}
+
+		validCount++
+		results = append(results, Result{
+			Name:       fmt.Sprintf("插件签名 (%s)", name),
+			Passed:     true,
+			Message:    fmt.Sprintf("插件签名有效 (%s)", filepath.Base(binaryPath)),
+			CanAutoFix: false,
+		})
+	}
+
+	if validCount == 0 {
+		results = append(results, Result{
+			Name:       "插件签名 (汇总)",
+			Passed:     false,
+			Message:    fmt.Sprintf("zero valid plugins: 零有效插件（候选 %d 个均未通过校验），拒绝启动", len(candidates)),
+			Suggestion: "修复上述插件缺失/签名问题，确保至少 1 个插件（发布包为 2 个）有效后再启动",
+			CanAutoFix: false,
+		})
 	}
 	return results
 }

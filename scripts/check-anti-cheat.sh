@@ -2,7 +2,7 @@
 # =============================================================================
 # GoalOS CI 反欺骗检查 — R-568（Beck 规则 5 的实现）
 # R-706: 层B增加行为变异检测——核心函数否定测试分支覆盖率>60%（G顾问审计）
-# R-735: 层1-3新增三个独立脚本（check-naked-map / check-error-swallow / check-contract-test-assertion）
+# R-735/W-08: 层 1 已迁移为 goalos-vettool 语义分析器；层 2/3 保持独立检查脚本
 #
 # 五层自动化检测:
 #   Layer A — 测试覆盖率
@@ -12,7 +12,7 @@
 #   Layer E — govulncheck（全量扫描）
 #
 # 配套 CI 脚本（R-735 新增）:
-#   check-naked-map.sh           — 层 1: AST 扫描裸 map[K]V 包级声明
+#   goalos-vettool               — 层 1: go/analysis 检查包级裸可变 map（旧 shell 脚本已删除）
 #   check-error-swallow.sh       — 层 2: go/analysis 扫描 _ 丢弃 error/ok
 #   check-contract-test-assertion.sh — 层 3: contract_test assertion 覆盖检测
 #

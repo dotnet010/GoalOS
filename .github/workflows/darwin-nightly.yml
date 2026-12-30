@@ -32,6 +32,12 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Semantic analyzers（Darwin 构建选择面）
+        shell: bash
+        run: |
+          go build -trimpath -buildvcs=false -o bin/goalos-vettool ./cmd/goalos-vettool
+          go vet -vettool=bin/goalos-vettool ./...
+
       # 平台专项特测：真实 unix socket bind + sun_path=104B 预算决算 + 目录权限 +
       # 镜像连带清理 + 并发连接隔离。刻意不带 -race：TSan ⊥ 受限 Seatbelt profile=
       # 平台事实（red-evidence 2026-09-10 对档——darwin race 非本项目闸口，race 闸=linux CI）。

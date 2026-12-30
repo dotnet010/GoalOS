@@ -27,6 +27,7 @@ type Tracer struct {
 }
 
 var (
+	//nakedmap:allow 全部写入与读取均由 activeMu 临界区保护，提供与受控 SafeMap 等效的读写隔离。
 	active   = make(map[string]*Tracer)
 	activeMu sync.Mutex
 )

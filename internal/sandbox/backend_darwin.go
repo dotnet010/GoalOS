@@ -20,7 +20,7 @@ func (b *DarwinBackend) Execute(ctx context.Context, cmd *CommandSpec, profile C
 		return nil, fmt.Errorf("darwin backend: CompiledProfile 零值非法（R-1106）——必须经 sandbox.Compile() 产出")
 	}
 	// 骨架：sandbox-exec 统一收口实现归 5.3 完成态。
-	return nil, fmt.Errorf("darwin backend: 骨架——实现归任务 5.3 完成态（sandbox-exec 统一收口）")
+	return nil, ErrNotImplemented
 }
 
 // Close — 后端关闭（幂等）。

@@ -1,4 +1,4 @@
-.PHONY: build test lint race deadcode clean install-plugin release ci build-xinchuang build-plugins test-platform test-xinchuang
+.PHONY: build test lint race deadcode clean install-plugin release release-artifacts ci build-xinchuang build-plugins build-analyzers test-platform test-xinchuang
 
 # EXE_EXT：Windows 下插件产物带 .exe 后缀（update_plugin_signatures.go 按平台
 # 补 .exe 解析产物——裸名输出=工具找不到=签名跳闸空转，releasecheck 红）。
@@ -25,6 +25,9 @@ EXE_EXT :=
 # Linux/macOS 保持 go test 默认包级并行，不继承 Windows 资源隔离。
 RACE_PACKAGE_FLAGS :=
 endif
+
+# VETTOOL：CI 语义分析器（裸可变 map R-1461 + Skeleton 合规 R-1473）。
+VETTOOL := bin/goalos-vettool$(EXE_EXT)
 
 build:
 	go build ./...
@@ -66,16 +69,17 @@ test-platform:
 # 触发面：本地=本目标；CI=docker-publish test 作业（runner=ubuntu，天然 linux）。
 # 未跑=标签测试面零实证，不得冒充全绿。
 #
-# 实证锚（2026-09-10 goalos-test：Ubuntu 24.04 / kernel 6.8.0-139 / go1.25.14）：
+# 实证锚（2026-09-10 Ubuntu 24.04 测试机：Ubuntu 24.04 / kernel 6.8.0-139 / go1.25.14）：
 #   TEST_EXIT=0；29 包全 ok；`ok internal/sandbox 0.002s`；--- FAIL 计数=0。
 #   4 处 platformBackend 调用点全 PASS——TestSandbox_GVisorTier_DetectAndRoute /
 #   TestSandbox_L5Disposable_HonestDeferral / TestSandbox_Spawn_AllFdsClosedExceptAllowlist /
 #   TestSandbox_MinimalRuntimeExec（骨架期 Execute 必返非 nil error 的 fail-closed 契约）。
-test-xinchuang: build-plugins
+test-xinchuang: build-plugins build-analyzers
 	@if [ "$$(go env GOOS)" != "linux" ]; then \
 		echo "test-xinchuang: 仅限 linux（当前 GOOS=$$(go env GOOS)）——darwin+xinchuang 为编译错误（platformBackend 重声明），windows 面不适用"; \
 		exit 1; \
 	fi
+	go vet -vettool=$(VETTOOL) -tags xinchuang ./internal/sandbox
 	go test -count=1 -v -timeout 300s -tags xinchuang ./internal/...
 
 deadcode:
@@ -99,13 +103,20 @@ all: lint race deadcode test build
 # 数据源重算比对 05 映射表）。
 # 会议 #198 D22 R-1157: build-xinchuang 接入 make ci 交叉编译检查
 # （linux/amd64+xinchuang 信创变体, -tags xinchuang 显式传参）。
-# build-plugins：插件产物 + 签名刷新（发布规范 #9 本地签名一致性）。
+# build-plugins：宿主插件产物 + 签名刷新（发布规范 #9 本地签名一致性）。
+# 保留无参 `go run scripts/update_plugin_signatures.go` 宿主行为（默认 -root plugins、-goos 宿主 GOOS），
+# 工具现已 fail-closed：遍历全部插件类型，缺失二进制/坏 manifest/写入失败/零插件一律非零退出，绝不部分成功。
 # **显式前置目标**（2026-09-10 PM 指令(2)）：内部测试闸口 TestReleaseReadiness_All
 # （internal/releasecheck 的 plugin-signatures 项）要求插件二进制已构建——缺则
 # `[FAIL] plugin-signatures: binary not found`，且红因**与构建标签无关**。
-# 事故实证（2026-09-10 goalos-test 实跑）：`go test -tags xinchuang ./internal/...`
+# 事故实证（2026-09-10 Ubuntu 24.04 测试机实跑）：`go test -tags xinchuang ./internal/...`
 # 在干净检出下 TEST_EXIT=1，首红即本项；补建插件后复跑 TEST_EXIT=0。
 # 故凡跑全量 `./internal/...` 的车道**必须**显式依赖本目标——严禁隐式前提。
+build-analyzers:
+	@echo "=== Building analyzers vettool (W-08/GA-6) ==="
+	@mkdir -p bin
+	@CGO_ENABLED=0 go build -trimpath -buildvcs=false -o $(VETTOOL) ./cmd/goalos-vettool
+
 build-plugins:
 	@echo "=== Building plugins (releasecheck 前置——发布规范 #9 本地签名一致性) ==="
 	@CGO_ENABLED=0 go build -trimpath -buildvcs=false -o plugins/capability/shell-executor/plugin-shell$(EXE_EXT) ./cmd/plugin-shell
@@ -114,9 +125,10 @@ build-plugins:
 
 ci: lint build
 	@$(MAKE) build-plugins
+	@$(MAKE) build-analyzers
 	@echo "=== Running CI check scripts ==="
 	@bash scripts/check-anti-cheat.sh . || exit 1
-	@bash scripts/check-naked-map.sh . || exit 1
+	@go vet -vettool=$(VETTOOL) ./... || exit 1
 	@bash scripts/check-error-swallow.sh . || exit 1
 	@bash scripts/check-contract-test-assertion.sh . || exit 1
 	@bash scripts/check-plugin-protocol.sh . || exit 1
@@ -152,8 +164,12 @@ build-xinchuang:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags xinchuang -trimpath -buildvcs=false -o goalos-daemon-xinchuang ./cmd/goalos/
 
 release: test
-	CGO_ENABLED=0 go build -trimpath -buildvcs=false -o goalos-daemon ./cmd/goalos/
-	CGO_ENABLED=0 go build -trimpath -buildvcs=false -o goalos ./cmd/goalos-cli/
+	@bash scripts/build_release_artifacts.sh --out dist
+
+# release-artifacts：不跑测试直接产出带完整 plugins/ 与精确最终字节签名的发布包。
+# 与 docker-publish.yml release 作业、internal/releasecheck 冒烟测试共用唯一脚本。
+release-artifacts:
+	@bash scripts/build_release_artifacts.sh --out dist
 
 clean:
 	rm -f goalos-daemon goalos goalos-cli plugin-websearch goalos-daemon-xinchuang

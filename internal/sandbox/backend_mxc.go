@@ -23,7 +23,7 @@ func (b *MXCBackend) Execute(ctx context.Context, cmd *CommandSpec, profile Comp
 		return nil, fmt.Errorf("mxc backend: CompiledProfile 零值非法（R-1106）——必须经 sandbox.Compile() 产出")
 	}
 	// 骨架：ProcessContainer 调用不实现（R-958——时间重分配给对抗测试+编译器余量）。
-	return nil, fmt.Errorf("mxc backend: 骨架——ProcessContainer 调用不实现（R-958 stub——时间重分配给对抗测试+编译器余量）")
+	return nil, ErrNotImplemented
 }
 
 // Close — 后端关闭（幂等）。

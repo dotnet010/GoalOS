@@ -4,31 +4,33 @@
 // Windows 受限档基座；spike 证据链=scripts/red-evidence/2026-08-3*~09-01 族）。
 //
 // 决议落地映射：
-//   R-1661 v2 生命周期：session profile（熵化一次性名）+Job KILL_ON_JOB_CLOSE
-//     （内核级绞杀不依赖 daemon 存活）+DeleteAppContainerProfile 退避重试
-//     （上限 10 次）+重复 Release 幂等。
-//   R-1667 v2 命名纪律（会议 #269 Jobs 裁决）：profile 名=GoalOS-AC-<action 前缀>
-//     -<crypto/rand 64bit 熵>——一次性资源（同名重建永久损坏实机纪律）；
-//     ALREADY_EXISTS=换名重试×3（严禁 derive 复用继承残留态）；其余失败=fail-closed
-//     带真实 HRESULT（pszDescription 不可为 NULL——幻影 profile 实锤归因）。
-//   R-1669 超时处决 fail-safe（会议 #269 Jobs 裁决）：execInContainer 超时路径
-//     TerminateProcess 后 2s bracket 确认物理死亡；未死=卡入不可中断内核态→
-//     tainted 标记→Release 焊死 FreeSid/DeleteProfile（宁泄露不 UAF）。
-//   R-1659 v3 具名能力：DeriveCapabilitySidsFromName("GoalOS-TC-<name>") 纯名称派生
-//     （零 profile 实体零残留）——工具链目录 RX 一次授予（幂等）；session 容器
-//     Capabilities[] 按契约声明携带（SE_GROUP_ENABLED——=0 静默无效实机实锤）。
-//     写面=session 包 SID 粒度（workspace 授予 M，Release 回收）。
-//   R-1653：执行≠读分离（启动面=CreateProcess 父 token；运行期=AC token）。
-//   F6：子进程 CWD 显式=workspace（继承 daemon CWD 不可读=「当前目录无效」实机实证）。
-//   R-1666：Precheck=原生探针（__goalos-probe——ERRNO 数字证据）。
-//   R-1668（会议 #268）：锁只护 state——执行体与绞杀全在锁外+wg 在飞计数
-//     （Execute 全程持锁=Release 绞杀死锁实机实锤）。
+//
+//	R-1661 v2 生命周期：session profile（熵化一次性名）+Job KILL_ON_JOB_CLOSE
+//	  （内核级绞杀不依赖 daemon 存活）+DeleteAppContainerProfile 退避重试
+//	  （上限 10 次）+重复 Release 幂等。
+//	R-1667 v2 命名纪律（会议 #269 Jobs 裁决）：profile 名=GoalOS-AC-<action 前缀>
+//	  -<crypto/rand 64bit 熵>——一次性资源（同名重建永久损坏实机纪律）；
+//	  ALREADY_EXISTS=换名重试×3（严禁 derive 复用继承残留态）；其余失败=fail-closed
+//	  带真实 HRESULT（pszDescription 不可为 NULL——幻影 profile 实锤归因）。
+//	R-1669 超时处决 fail-safe（会议 #269 Jobs 裁决）：execInContainer 超时路径
+//	  TerminateProcess 后 2s bracket 确认物理死亡；未死=卡入不可中断内核态→
+//	  tainted 标记→Release 焊死 FreeSid/DeleteProfile（宁泄露不 UAF）。
+//	R-1659 v3 具名能力：DeriveCapabilitySidsFromName("GoalOS-TC-<name>") 纯名称派生
+//	  （零 profile 实体零残留）——工具链目录 RX 一次授予（幂等）；session 容器
+//	  Capabilities[] 按契约声明携带（SE_GROUP_ENABLED——=0 静默无效实机实锤）。
+//	  写面=session 包 SID 粒度（workspace 授予 M，Release 回收）。
+//	R-1653：执行≠读分离（启动面=CreateProcess 父 token；运行期=AC token）。
+//	F6：子进程 CWD 显式=workspace（继承 daemon CWD 不可读=「当前目录无效」实机实证）。
+//	R-1666：Precheck=原生探针（__goalos-probe——ERRNO 数字证据）。
+//	R-1668（会议 #268）：锁只护 state——执行体与绞杀全在锁外+wg 在飞计数
+//	  （Execute 全程持锁=Release 绞杀死锁实机实锤）。
 package runtime
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,19 +53,20 @@ var (
 	winACKernelbase = windows.NewLazySystemDLL("kernelbase.dll")
 	winACAdvapi     = windows.NewLazySystemDLL("advapi32.dll")
 
-	procCreateAppContainerProfile     = winACUserenv.NewProc("CreateAppContainerProfile")
-	procDeleteAppContainerProfile     = winACUserenv.NewProc("DeleteAppContainerProfile")
-	procDeriveCapabilitySidsFromName  = winACKernelbase.NewProc("DeriveCapabilitySidsFromName")
-	procSetEntriesInAclW              = winACAdvapi.NewProc("SetEntriesInAclW")
+	procCreateAppContainerProfile    = winACUserenv.NewProc("CreateAppContainerProfile")
+	procDeleteAppContainerProfile    = winACUserenv.NewProc("DeleteAppContainerProfile")
+	procDeriveCapabilitySidsFromName = winACKernelbase.NewProc("DeriveCapabilitySidsFromName")
+	procSetEntriesInAclW             = winACAdvapi.NewProc("SetEntriesInAclW")
 )
 
 const (
 	procThreadAttributeSecurityCapabilities = 0x00020009
 	startfUseStdHandles                     = 0x00000100
 	extendedStartupinfoPresent              = 0x00080000
-	// EXPLICIT_ACCESS 形态
+	// EXPLICIT_ACCESS 形态——WinNT.h ACCESS_MODE：GRANT_ACCESS=1, SET_ACCESS=2, DENY_ACCESS=3, REVOKE_ACCESS=4。
+	// （历史值 revokeAccess=3 误为 DENY_ACCESS，导致 Release 的 RevokeACE 静默不回收任何授权 ACE——round41 实测修正。）
 	grantAccess  = 1
-	revokeAccess = 3
+	revokeAccess = 4
 	// Trustee
 	trusteeIsSid = 0
 	// 继承：SUB_CONTAINERS_AND_OBJECTS_INHERIT=(OI)(CI)
@@ -87,22 +90,23 @@ type explicitAccessW struct {
 	trustee           trusteeW
 }
 type trusteeW struct {
-	multipleAccount       *trusteeW
-	multipleAccountOp     int32
-	trusteeForm           int32
-	trusteeType           int32
-	ptstrName             *uint16 // TrusteeForm=TRUSTEE_IS_SID 时=SID 指针
+	multipleAccount   *trusteeW
+	multipleAccountOp int32
+	trusteeForm       int32
+	trusteeType       int32
+	ptstrName         *uint16 // TrusteeForm=TRUSTEE_IS_SID 时=SID 指针
 }
 
 // ─── profile/SID 原语 ───
 
 // winACCreateProfileFresh 创建 AppContainer profile——熵化命名+撞名有界重试
-//（R-1667 v2——会议 #269 Jobs 裁决）：
+// （R-1667 v2——会议 #269 Jobs 裁决）：
 //   - 名=GoalOS-AC-<action 净化前缀≤24>-<crypto/rand 64bit 熵 16hex>——profile 名
 //     是一次性资源（同名重建永久损坏实机纪律），熵后缀构造性防撞；
 //   - ALREADY_EXISTS（0x800700B7）=偶发撞名→换新名重试（上限 3 次）——
 //     严禁 derive 复用（继承前序残留注册表/包虚拟化脏状态）；
 //   - 其余任何失败=立即 fail-closed 带真实 HRESULT。
+//
 // 历史教训（2026-09-06 实机实锤）：pszDescription 不可为 NULL——=0 则 create
 // 静默 E_INVALIDARG；若再叠「全失败 derive 兜底」=产出幻影 profile（derive 纯哈希
 // 恒成功不要求实体存在），下游 spawn 报 file-not-found 且归因被误导。
@@ -614,7 +618,7 @@ func (h *winACHandle) Execute(ctx context.Context, req ExecuteRequest) (ExecuteR
 
 // spawnInContainer AC 内拉起子进程（SUSPENDED 创建→入 Job→Resume——消灭先跑后入
 // job 的竞态窗口；输出=tmpDir 捕获文件继承句柄）。返回=捕获文件路径+进程信息
-//（句柄所有权移交调用方）。execInContainer=同步等待面；spawnDetachedInContainer=
+// （句柄所有权移交调用方）。execInContainer=同步等待面；spawnDetachedInContainer=
 // 长驻面（fd3d 族——不等待不读回，Job KILL_ON_JOB_CLOSE 收尾）。
 func (h *winACHandle) spawnInContainer(binary string, args []string) (string, windows.ProcessInformation, error) {
 	var pi windows.ProcessInformation
@@ -688,7 +692,7 @@ func (h *winACHandle) spawnInContainer(binary string, args []string) (string, wi
 }
 
 // spawnDetachedInContainer 长驻子进程拉起（fd3d 族——不等不收；句柄即关
-//（Job 成员身份已建立=KILL_ON_JOB_CLOSE 覆盖，进程句柄非存活依据））。
+// （Job 成员身份已建立=KILL_ON_JOB_CLOSE 覆盖，进程句柄非存活依据））。
 func (h *winACHandle) spawnDetachedInContainer(binary string, args []string) (string, error) {
 	outFile, pi, err := h.spawnInContainer(binary, args)
 	if err != nil {
@@ -729,10 +733,30 @@ func (h *winACHandle) execInContainer(_ context.Context, binary string, args []s
 	return int(code), string(data)
 }
 
+// waitWinACInflight 把 WaitGroup 纳入调用方期限。
+// state 已在锁内翻为 Released，后续 spawn/Execute 不能 Add；若 wedge 永不结束，仅等待 goroutine
+// 与必要内核句柄按 tainted fail-safe 保留，调用 Release 的 daemon 路径必须及时得到错误。
+func waitWinACInflight(ctx context.Context, wg *sync.WaitGroup) error {
+	if ctx == nil {
+		return fmt.Errorf("runtime: WinAC Release requires a non-nil context")
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("runtime: WinAC inflight process reaping exceeded Release deadline: %w", ctx.Err())
+	}
+}
+
 // Release 清理（R-1661 v2）：翻 state→关 Job（绞杀在飞+全部子孙，锁外——
-// 锁内关=与在飞 Execute 死锁实锤）→等在飞收尾→收 ACE→删 profile（退避重试）
-// →幂等（二次调用=成功）。
-func (h *winACHandle) Release(context.Context) error {
+// 锁内关=与在飞 Execute 死锁实锤）→在 ctx 内等在飞收尾→收 ACE→删 profile（退避重试）
+// →幂等（二次调用=成功）。物理死亡未确认时返回错误并保留 SID/profile/必要句柄。
+func (h *winACHandle) Release(ctx context.Context) error {
 	h.mu.Lock()
 	if h.state == HandleReleased || h.state == HandleDestroyed {
 		h.mu.Unlock()
@@ -743,29 +767,33 @@ func (h *winACHandle) Release(context.Context) error {
 	if h.fd3Ln != nil {
 		h.fd3Ln.Close() // broker Accept 循环退出（fd3d 由 Job 绞杀——下同族覆盖）
 	}
-	windows.CloseHandle(h.job) // KILL_ON_JOB_CLOSE=内核级绞杀（先绞杀再等收尾——反序=白等在飞超时）
-	h.wg.Wait()                // 在飞 execInContainer 收尾后方可 FreeSid/收 ACE
-	var errs []string
+	var errs []error
+	if err := windows.CloseHandle(h.job); err != nil { // KILL_ON_JOB_CLOSE=内核级绞杀（先绞杀再等收尾）
+		h.tainted.Store(true) // Job 绞杀未确认，不能释放仍可能存活进程引用的 SID/profile。
+		errs = append(errs, fmt.Errorf("CloseHandle(job): %w", err))
+	}
+	if err := waitWinACInflight(ctx, &h.wg); err != nil {
+		h.tainted.Store(true)
+		errs = append(errs, err)
+	}
 	// ACE 回收不受 taint 影响（收窄存活进程访问面=安全方向；不触碰 SID 内存/profile 实体）
 	for _, root := range []string{h.p.workspace, h.p.tmpDir} {
 		if err := winACRevokeACE(root, h.sid); err != nil {
-			errs = append(errs, err.Error())
+			errs = append(errs, err)
 		}
 	}
 	if h.tainted.Load() {
-		// R-1669 fail-safe：不可杀进程仍在存活——FreeSid/DeleteProfile 焊死跳过
-		//（宁泄露单次句柄+profile 残留，绝不在存活进程下释放=UAF 构造性不可能）。
-		// 泄露面=注册表 Mappings 项+Packages 虚拟化目录（profile 名熵化一次性，零复用零污染后续 session）。
-		// state 已于本函数顶部锁内翻转=HandleReleased（幂等不受损）。
-		return fmt.Errorf("runtime: CRITICAL 句柄 tainted（不可杀进程存活）——已泄露式跳过 profile/SID 回收（R-1669 fail-safe；泄露 profile=%s 需人工核查）",
-			h.profile)
+		// R-1669 fail-safe：不可杀或等待未确认的进程仍可能存活——FreeSid/DeleteProfile 焊死跳过。
+		// state 已翻转，本调用返回后由负责人按 profile/PID 取证；绝不以无界等待换假成功。
+		errs = append(errs, fmt.Errorf("runtime: CRITICAL 句柄 tainted（物理死亡未确认）——已泄露式跳过 profile/SID 回收（R-1669 fail-safe；泄露 profile=%s 需人工核查）", h.profile))
+		return errors.Join(errs...)
 	}
 	if err := winACDeleteProfile(h.profile); err != nil {
-		errs = append(errs, err.Error())
+		errs = append(errs, err)
 	}
 	windows.FreeSid(h.sid)
-	if len(errs) > 0 {
-		return fmt.Errorf("runtime: Release 部分失败: %s", strings.Join(errs, "; "))
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("runtime: Release 部分失败: %w", err)
 	}
 	return nil
 }

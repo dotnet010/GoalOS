@@ -44,7 +44,7 @@ func (b *GVisorBackend) Execute(ctx context.Context, cmd *CommandSpec, profile C
 		return nil, fmt.Errorf("gvisor: CompiledProfile 零值非法（R-1106）——必须经 Compile() 产出")
 	}
 	// 骨架：runsc 子进程调用归 3.19 完成态
-	return nil, fmt.Errorf("gvisor: 骨架——runsc 子进程调用归任务 3.19 完成态（kvm=%v systrap=%v）", b.kvmAvailable, b.systrap)
+	return nil, ErrNotImplemented
 }
 
 // Close — 关闭后端（幂等）。

@@ -24,11 +24,18 @@ func main() {
 	}
 
 	cmd := os.Args[1]
-	c := client.New(defaultDaemonURL)
+	baseURL := daemonBaseURL()
+	c := client.New(baseURL)
 
 	// Auto-start daemon if not running
 	if cmd != "daemon" && cmd != "help" && cmd != "version" {
 		if ok, _ := c.Health(); !ok {
+			// 自定义端点可能是远程 daemon，也可能使用不同本地端口；无参数 startDaemon 只会拉起默认端口，
+			// 因此必须明确失败，绝不能启动一个与后续轮询地址不一致的本地进程。
+			if !isDefaultDaemonURL(baseURL) {
+				fmt.Fprintf(os.Stderr, "错误: daemon 不可达 (%s)；自定义 GOALOS_DAEMON_URL 不自动启动本地 daemon，请显式启动对应端点\n", baseURL)
+				os.Exit(2)
+			}
 			fmt.Println("Daemon 未运行。正在启动...")
 			if err := startDaemon(); err != nil {
 				fmt.Fprintf(os.Stderr, "错误: 无法启动 Daemon。请检查 ~/.goalos/logs/\n")
@@ -141,6 +148,9 @@ func main() {
 		data, _ := json.MarshalIndent(status, "", "  ")
 		fmt.Println(string(data))
 
+	case "daemon":
+		handleDaemon(os.Args[2:])
+
 	case "events":
 		// R-832 B11: goalos events <goal_id> [--format text]
 		if len(os.Args) < 3 {
@@ -215,6 +225,36 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("目标已创建: %s\n状态: 进行中\n", resp.GoalID)
+	}
+}
+
+func isDefaultDaemonURL(raw string) bool {
+	return strings.EqualFold(strings.TrimRight(strings.TrimSpace(raw), "/"), defaultDaemonURL)
+}
+
+// daemonBaseURL 返回 daemon HTTP 基地址；GOALOS_DAEMON_URL 非空时优先使用，否则回退本机默认端口。
+func daemonBaseURL() string {
+	if v := strings.TrimSpace(os.Getenv("GOALOS_DAEMON_URL")); v != "" {
+		return v
+	}
+	return defaultDaemonURL
+}
+
+// handleDaemon 处理 goalos daemon 子命令，避免落入默认自然语言目标分支。
+// restart 当前无自动重启能力：明确报错并以非零退出码结束，不发 HTTP 请求、不启停任何进程。
+func handleDaemon(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "用法: goalos daemon restart（当前不支持自动重启）")
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "restart":
+		fmt.Fprintln(os.Stderr, "错误: [RESTART_NOT_SUPPORTED] 不支持自动重启：当前版本未提供自动重启能力，本次调用未停止或启动任何进程；如需重启请手动停止后重新启动 daemon")
+		os.Exit(1)
+	default:
+		fmt.Fprintf(os.Stderr, "未知或不支持的 daemon 子命令: %s\n", args[0])
+		fmt.Fprintln(os.Stderr, "用法: goalos daemon restart（当前不支持自动重启）")
+		os.Exit(1)
 	}
 }
 
@@ -605,6 +645,7 @@ func printUsage() {
   goalos review <id> <act> --accept --confirm  接受结果
   goalos review <id> <act> --refine "<desc>"   修改需求
   goalos health                      系统状态（JSON）
+  goalos daemon restart              重启守护进程（当前不支持自动重启——明确报错退出 1，不停止进程）
   goalos version                     显示版本
   goalos help                        显示帮助`)
 }

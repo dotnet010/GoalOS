@@ -41,13 +41,33 @@ GoalOS 不是聊天机器人，不是 Workflow 引擎，不是 Agent 框架。�
 
 ### 安装
 
-从 [Releases](https://github.com/dotnet010/GoalOS/releases) 下载对应平台的二进制文件。
+从 [Releases](https://github.com/dotnet010/GoalOS/releases) 下载对应平台的发布归档：
+
+- macOS：`goalos-darwin-arm64.tar.gz`、`goalos-darwin-amd64.tar.gz`
+- Linux：`goalos-linux-amd64.tar.gz`、`goalos-linux-arm64.tar.gz`
+- Windows：`goalos-windows-amd64.zip`
+- 麒麟 Kylin V10 SP1：`goalos-kylin-v10-sp1-amd64.tar.gz`（外包名保留麒麟专用名；包内 daemon/CLI 名为 `goalos-daemon` 与 `goalos`）
+
+每个发布归档都包含 `goalos-daemon`（Windows 为 `goalos-daemon.exe`）、CLI `goalos`（Windows 为 `goalos.exe`）以及完整的 `plugins/` 目录树（`plugins/<类型>/<名称>/plugin.json` 及对应插件二进制）。Windows 插件二进制文件带 `.exe` 后缀，而 `plugin.json` 中的 `binary` 保持无后缀逻辑名（如 `./plugin-shell`）；daemon 在 Windows 自动解析 `.exe`、在非 Windows 平台解析裸名，绝不回落到无后缀同名诱饵文件。
+
+直接解压到 `~/.goalos`，包内 `plugins/` 就会落到 daemon 默认插件根目录 `~/.goalos/plugins`：
 
 ```bash
-# macOS/Linux
-tar xzf goalos-<os>-<arch>.tar.gz
-./goalos-daemon &
+# Linux / macOS（按实际归档名替换；麒麟用 goalos-kylin-v10-sp1-amd64.tar.gz）
+mkdir -p ~/.goalos
+tar xzf goalos-linux-amd64.tar.gz -C ~/.goalos
+~/.goalos/goalos-daemon &
 ```
+
+```powershell
+# Windows PowerShell
+Expand-Archive -Path goalos-windows-amd64.zip -DestinationPath "$HOME\.goalos" -Force
+& "$HOME\.goalos\goalos-daemon.exe"
+```
+
+也可以先解压到任意目录，再把 `plugins/` 下的内容复制到 `~/.goalos/plugins/`，并将 `goalos-daemon` 与 `goalos` 放到 `PATH` 中。
+
+启动自检是 fail-closed 的，且**绝不会改写 `plugin.json`**：任何插件出现 manifest 缺失/不可读/解析失败、二进制缺失或签名不匹配，都会以具体原因拒绝启动；零有效插件同样拒绝启动。遇到此类失败应重新安装匹配的发布包（或在目标系统重新构建插件并更新签名），不要手工篡改签名。自动化发布冒烟只使用本地假 OpenAI 兼容服务（绝不发送真实模型请求），绝不关闭 shell 沙箱控制。麒麟 V10 SP1 信创验收必须在麒麟物理实机完成——Ubuntu 运行或模拟车道均不能冒充麒麟证据。
 
 ### 第一个目标
 
@@ -182,7 +202,19 @@ git clone https://github.com/dotnet010/GoalOS.git
 cd GoalOS
 go build -o goalos-daemon ./cmd/goalos/
 go build -o goalos-cli ./cmd/goalos-cli/
+
+# 宿主插件二进制 + fail-closed 宿主签名刷新
+# （无参 go run scripts/update_plugin_signatures.go 默认 -root plugins -goos <宿主>）
+make build-plugins
+
+# 含插件目录与精确最终字节签名的完整发布包 -> ./dist
+make release-artifacts
+# 等价直接调用 / 指定单目标构建：
+# bash scripts/build_release_artifacts.sh --out dist
+# bash scripts/build_release_artifacts.sh --out dist --target windows/amd64 --target linux/amd64 --target kylin
 ```
+
+`internal/releasecheck` 中的发布层冒烟测试由默认关闭的 `GOALOS_RELEASE_SMOKE=1` 门禁控制：普通 `make ci` 将其记录为 `SKIP`（绝不写成 `PASS`）。CI 中 `windows-daily.yml` 的 `release-smoke-linux` 作业与 Windows 冒烟步骤显式设置 `GOALOS_RELEASE_SMOKE=1`，并禁止任何 `SKIP` 或 `FAIL`。测试统一通过 `scripts/build_release_artifacts.sh` 构建归档，只把归档内文件解压到独立 `HOME`（运行期无源码目录、PATH 中无 Go 工具链），核验恰好发现 2 个插件，并用本地假模型驱动一个必须由真实 shell 输出文件验证的目标；缺插件、零插件、坏签名三类反例则必须启动失败。
 
 ## 文档
 

@@ -44,6 +44,8 @@ const (
 	ForbiddenStandaloneSpecializedWorkflowRel = ".github/workflows/s266_winlogon_specialized.yml"
 	// RoutineWindowsJobID 是 windows-daily.yml 例行 job ID（push/schedule/workflow_dispatch 均运行）。
 	RoutineWindowsJobID = "windows-build-test"
+	// ReleaseSmokeJobID 是 windows-daily.yml 内 ubuntu-latest 发布层安装冒烟 job ID。
+	ReleaseSmokeJobID = "release-smoke-linux"
 	// SpecializedJobID 是 windows-daily.yml 内唯一允许运行 S-266 专项的 job ID。
 	SpecializedJobID = "s266-characterization"
 	// SpecializedJobIf 是 s266-characterization job 唯一合法的 job 级触发条件表达式。

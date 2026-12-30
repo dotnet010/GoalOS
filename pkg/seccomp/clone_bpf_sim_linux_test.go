@@ -117,6 +117,43 @@ func TestCloneBPF_ErrnoProfile_KeepsErrno(t *testing.T) {
 	}
 }
 
+// TestBuildBPF_AllowsReadAndRejectsUnlistedSyscall 验证白名单可表示 x86_64 read=0，
+// 且每个命中分支都跳到 RET_ALLOW 而非落入通用拒绝或 clone 专用块。
+// layer: unit, lane: routine（确定性 BPF 模拟，无特权、无外部依赖）。
+func TestBuildBPF_AllowsReadAndRejectsUnlistedSyscall(t *testing.T) {
+	_, syscallMap := detectArch()
+	readNr, ok := syscallMap["read"]
+	if !ok {
+		t.Fatal("前置: 当前架构映射缺 read")
+	}
+	writeNr, ok := syscallMap["write"]
+	if !ok {
+		t.Fatal("前置: 当前架构映射缺 write")
+	}
+	socketNr, ok := syscallMap["socket"]
+	if !ok {
+		t.Fatal("前置: 当前架构映射缺 socket")
+	}
+
+	insns := buildBPF(&Profile{DefaultAction: "errno", AllowedSyscalls: []string{"read", "write"}})
+	for _, tc := range []struct {
+		name string
+		nr   uint32
+	}{
+		{name: "read", nr: readNr},
+		{name: "write", nr: writeNr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := simRun(t, insns, tc.nr, 0); got != seccompRetAllow {
+				t.Fatalf("白名单 syscall %s(nr=%d) 裁决=0x%08X，期望 RET_ALLOW=0x%08X", tc.name, tc.nr, got, seccompRetAllow)
+			}
+		})
+	}
+	if got := simRun(t, insns, socketNr, 0); got != seccompRetErrno|1 {
+		t.Fatalf("未列入白名单的 socket(nr=%d) 裁决=0x%08X，期望 RET_ERRNO|EPERM=0x%08X", socketNr, got, seccompRetErrno|1)
+	}
+}
+
 // detectArchSyscallNo 返回当前架构下指定 syscall 名对应的编号（复用生产映射）。
 func detectArchSyscallNo(t *testing.T, name string) uint32 {
 	t.Helper()

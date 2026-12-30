@@ -489,7 +489,7 @@ func main() {
 		log.Fatalf("HTTP: %v（EADDRINUSE=大声失败，R-1378 同源）", err)
 	}
 	server := &http.Server{Handler: mux}
-	// HTTP stop/restart 与 OS signal 共用同一主等待 context；必须在任何 Serve
+	// HTTP stop 与 OS signal 共用同一主等待 context；必须在任何 Serve
 	// goroutine 启动前一次性注册，避免健康运行期 hook 为 nil 或并发改写。
 	ctx, stop := newDaemonShutdownContext(api)
 	defer stop()
@@ -552,7 +552,7 @@ func main() {
 	log.Printf(`{"level":"INFO","ts":"%s","msg":"GoalOS stopped."}`, time.Now().Format(time.RFC3339))
 }
 
-// newDaemonShutdownContext 将 HTTP stop/restart 与 SIGINT/SIGTERM 接到同一个
+// newDaemonShutdownContext 将 HTTP stop 与 SIGINT/SIGTERM 接到同一个
 // 主等待 context。hook 只负责非阻塞取消；实际清理由 main 单点执行，避免重复关闭。
 func newDaemonShutdownContext(api *daemon.Handler) (context.Context, context.CancelFunc) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

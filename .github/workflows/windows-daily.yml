@@ -43,6 +43,12 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Semantic analyzers（Windows 构建选择面）
+        shell: bash
+        run: |
+          go build -trimpath -buildvcs=false -o bin/goalos-vettool.exe ./cmd/goalos-vettool
+          go vet -vettool=bin/goalos-vettool.exe ./...
+
       # Test Pyramid 设计闸：prototype 测试全部在注册表具名分类，specialized（管理员/建账户等）测试不得泄入例行 lane；
       # 纯静态 AST/YAML 机检，零账户操作。机检不通过则后续测试步不运行。
       - name: Test Pyramid 分层与车道设计闸（scripts/check_test_pyramid.sh）
@@ -137,6 +143,137 @@ jobs:
             [ -n "$seconds" ] || { echo "missing package duration in run $i"; exit 1; }
             awk -v value="$seconds" 'BEGIN { exit !(value+0 <= 30.0) }' || { echo "prototype run $i exceeds 30s: $seconds"; exit 1; }
           done
+
+      # 发布层冒烟（金字塔第6层 release）放在既有例行步之后，确保既有平台信号先完整采集；
+      # 显式开启默认关闭门禁 GOALOS_RELEASE_SMOKE=1，并要求精确 PASS 集、零 SKIP/FAIL（SKIP 绝不冒充 PASS）。
+      - name: Release packaging and fail-closed startup smoke（禁止 SKIP）
+        shell: bash
+        env:
+          GOALOS_RELEASE_SMOKE: "1"
+        run: |
+          set -uo pipefail
+          log_file=release-smoke-package-negative.log
+          names=(
+            TestReleaseSmoke_PackageLayoutAndSignatures
+            TestReleaseSmoke_MissingPluginStartupFails
+            TestReleaseSmoke_ZeroPluginStartupFails
+            TestReleaseSmoke_BadSignatureStartupFails
+          )
+          status=0
+          go test -count=1 -v -timeout 10m -run '^TestReleaseSmoke_(PackageLayoutAndSignatures|MissingPluginStartupFails|ZeroPluginStartupFails|BadSignatureStartupFails)$' ./internal/releasecheck/ >"$log_file" 2>&1 || status=$?
+          cat "$log_file"
+          if [ "$status" -ne 0 ]; then
+            echo "release smoke packaging/negative go test failed with exit $status" >&2
+            exit "$status"
+          fi
+          if grep -Eq -- '(^|[[:space:]])--- (SKIP|FAIL):' "$log_file" || grep -Eq -- '^(FAIL|panic:)' "$log_file"; then
+            echo "release smoke forbids SKIP/FAIL/panic markers" >&2
+            exit 1
+          fi
+          for name in "${names[@]}"; do
+            grep -Eq -- "^--- PASS: ${name}([[:space:]]|$)" "$log_file" || { echo "missing exact PASS marker for $name" >&2; exit 1; }
+          done
+
+      - name: Release fake-goal shell smoke（fake model only，禁止 SKIP）
+        shell: bash
+        env:
+          GOALOS_RELEASE_SMOKE: "1"
+        run: |
+          set -uo pipefail
+          log_file=release-smoke-shell.log
+          status=0
+          go test -count=1 -v -timeout 10m -run '^TestReleaseSmoke_DaemonGoalShellExecution$' ./internal/releasecheck/ >"$log_file" 2>&1 || status=$?
+          cat "$log_file"
+          if [ "$status" -ne 0 ]; then
+            echo "release fake-goal shell smoke failed with exit $status" >&2
+            exit "$status"
+          fi
+          if grep -Eq -- '(^|[[:space:]])--- (SKIP|FAIL):' "$log_file" || grep -Eq -- '^(FAIL|panic:)' "$log_file"; then
+            echo "release fake-goal shell smoke forbids SKIP/FAIL/panic (BLOCKED must not pass CI)" >&2
+            exit 1
+          fi
+          grep -Eq -- '^--- PASS: TestReleaseSmoke_DaemonGoalShellExecution([[:space:]]|$)' "$log_file" || { echo "missing exact PASS marker for TestReleaseSmoke_DaemonGoalShellExecution" >&2; exit 1; }
+
+  # 发布层冒烟（金字塔第6层 release）：与例行/专项 job 同处已在默认分支的 windows-daily，
+  # 使分支 push 即可运行 Ubuntu 冒烟，不增加 docker-publish 的 branch 触发或分派发布 workflow。
+  release-smoke-linux:
+    # ubuntu-latest 实机跑统一打包脚本产物、失败关闭负例启动与本地 fake OpenAI 模型驱动的 shell 目标。
+    # 默认关闭门禁 GOALOS_RELEASE_SMOKE=1 在此显式开启并要求精确 PASS 集、零 SKIP/FAIL；
+    # 不以 xinchuang-simulate 冒充通用 Ubuntu 证据，也不冒充麒麟物理实机验收。
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install bubblewrap prerequisite for real sandboxed shell smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          bwrap --version
+
+
+      - name: Test Pyramid 分层与车道设计闸
+        shell: bash
+        run: bash scripts/check_test_pyramid.sh
+
+      - name: Release packaging and fail-closed startup smoke（禁止 SKIP）
+        shell: bash
+        env:
+          GOALOS_RELEASE_SMOKE: "1"
+        run: |
+          set -uo pipefail
+          log_file=release-smoke-package-negative.log
+          names=(
+            TestReleaseSmoke_PackageLayoutAndSignatures
+            TestReleaseSmoke_MissingPluginStartupFails
+            TestReleaseSmoke_ZeroPluginStartupFails
+            TestReleaseSmoke_BadSignatureStartupFails
+          )
+          status=0
+          go test -count=1 -v -timeout 10m -run '^TestReleaseSmoke_(PackageLayoutAndSignatures|MissingPluginStartupFails|ZeroPluginStartupFails|BadSignatureStartupFails)$' ./internal/releasecheck/ >"$log_file" 2>&1 || status=$?
+          cat "$log_file"
+          if [ "$status" -ne 0 ]; then
+            echo "release smoke packaging/negative go test failed with exit $status" >&2
+            exit "$status"
+          fi
+          if grep -Eq -- '(^|[[:space:]])--- (SKIP|FAIL):' "$log_file" || grep -Eq -- '^(FAIL|panic:)' "$log_file"; then
+            echo "release smoke forbids SKIP/FAIL/panic markers" >&2
+            exit 1
+          fi
+          for name in "${names[@]}"; do
+            grep -Eq -- "^--- PASS: ${name}([[:space:]]|$)" "$log_file" || { echo "missing exact PASS marker for $name" >&2; exit 1; }
+          done
+
+      - name: Release fake-goal shell smoke（fake model only，禁止 SKIP）
+        shell: bash
+        env:
+          GOALOS_RELEASE_SMOKE: "1"
+        run: |
+          set -uo pipefail
+          log_file=release-smoke-shell.log
+          status=0
+          go test -count=1 -v -timeout 10m -run '^TestReleaseSmoke_DaemonGoalShellExecution$' ./internal/releasecheck/ >"$log_file" 2>&1 || status=$?
+          cat "$log_file"
+          if [ "$status" -ne 0 ]; then
+            echo "release fake-goal shell smoke failed with exit $status" >&2
+            exit "$status"
+          fi
+          if grep -Eq -- '(^|[[:space:]])--- (SKIP|FAIL):' "$log_file" || grep -Eq -- '^(FAIL|panic:)' "$log_file"; then
+            echo "release fake-goal shell smoke forbids SKIP/FAIL/panic (BLOCKED must not pass CI)" >&2
+            exit 1
+          fi
+          grep -Eq -- '^--- PASS: TestReleaseSmoke_DaemonGoalShellExecution([[:space:]]|$)' "$log_file" || { echo "missing exact PASS marker for TestReleaseSmoke_DaemonGoalShellExecution" >&2; exit 1; }
 
   # S-266 专项特征化 job：放在已在默认分支 main 上的 windows-daily.yml 内（独立新 workflow 不在默认分支则 GitHub 不允许 workflow_dispatch）。
   # 仅手动触发：push/schedule 下本 job 按 job 级 if 不运行（记 NOT_RUN，绝不写成 PASS，也不影响 windows-build-test）；

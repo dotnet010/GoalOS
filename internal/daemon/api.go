@@ -858,12 +858,10 @@ func (h *Handler) HandleDaemonStop(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// HandleDaemonRestart 重启 Daemon。POST /api/system/restart。
+// HandleDaemonRestart 处理 POST /api/system/restart。
+// 当前版本不具备替代进程拉起能力，诚实返回 501 且不调用 onShutdown，保持当前 daemon 运行。
 func (h *Handler) HandleDaemonRestart(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusAccepted, map[string]string{"status": "restarting"})
-	if h.onShutdown != nil {
-		h.onShutdown()
-	}
+	writeError(w, http.StatusNotImplemented, goalErr.CodeRestartNotSupported, "不支持自动重启：当前版本未提供自动重启能力，当前守护进程保持运行；如需重启请手动停止后重新启动")
 }
 
 // SetRuntimePresentation 注入 Runtime 呈现数据源（任务 5.5——R-1640-2 组合根接线；

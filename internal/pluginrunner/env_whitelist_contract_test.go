@@ -16,6 +16,7 @@ func TestChildEnv_Whitelist(t *testing.T) {
 	// (3)daemon 侧注入敏感变量（模拟泄漏场景——构造侧必须不受影响）
 	t.Setenv("GOALOS_SECRET_KEY", "supersecret")
 	t.Setenv("DAEMON_SECRET", "alsosensitive")
+	t.Setenv("GOCOVERDIR", "")
 
 	env := childEnv(ExecConfig{WorkDir: "/tmp/ws", TmpDir: "/tmp/tmp"})
 
@@ -45,5 +46,35 @@ func TestChildEnv_Whitelist(t *testing.T) {
 	}
 	if !seen["PATH"] || !seen["GOALOS_WORKSPACE"] {
 		t.Fatalf("白名单值未生效: %v", env)
+	}
+}
+
+// TestChildEnv_CoverageUsesSandboxTmp — layer: contract, lane: routine。
+// go test -cover 的重 exec helper 必须拿到 GOCOVERDIR，否则 Go runtime 向 stderr 报警并触发严格预检失败。
+// 只传非 secret 的覆盖率变量，且值必须是本子进程可写的沙箱 tmp，不透传父 coverage 目录。
+func TestChildEnv_CoverageUsesSandboxTmp(t *testing.T) {
+	parentCover := t.TempDir()
+	sandboxTmp := t.TempDir()
+	t.Setenv("GOCOVERDIR", parentCover)
+	t.Setenv("GOALOS_SECRET_KEY", "coverage-secret-must-not-cross")
+
+	env := childEnv(ExecConfig{WorkDir: t.TempDir(), TmpDir: sandboxTmp})
+	allowed := map[string]bool{"PATH": true, "HOME": true, "GOALOS_WORKSPACE": true, "GOALOS_TMP": true, "GOCOVERDIR": true}
+	seen := map[string]string{}
+	for _, kv := range env {
+		key, value, _ := strings.Cut(kv, "=")
+		if !allowed[key] {
+			t.Fatalf("coverage 模式引入白名单外变量: %q", key)
+		}
+		if _, duplicate := seen[key]; duplicate {
+			t.Fatalf("coverage 模式变量重复: %q", key)
+		}
+		seen[key] = value
+		if strings.Contains(kv, "coverage-secret-must-not-cross") || strings.Contains(kv, parentCover) {
+			t.Fatalf("secret 或父 coverage 目录透传进子进程: %q", kv)
+		}
+	}
+	if len(env) != 5 || seen["GOCOVERDIR"] != sandboxTmp {
+		t.Fatalf("coverage 子进程应且只应增加沙箱内 GOCOVERDIR: len=%d got=%q want=%q", len(env), seen["GOCOVERDIR"], sandboxTmp)
 	}
 }

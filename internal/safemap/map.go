@@ -1,7 +1,7 @@
 // Package safemap — 框架基础设施 F1（Week 0）
 // 并发安全泛型 map。内部 sync.RWMutex + map[K]V。
 // R-761: Range 基于快照遍历——回调中 Store/Delete 不会死锁。
-// CI 强制: 包级裸 map[K]V 声明→check-naked-map.sh 红色。
+// CI 强制: 包级裸可变 map[K]V 由 goalos-vettool 的 nakedmap 分析器拒绝。
 
 package safemap
 

@@ -20,10 +20,11 @@ const (
 
 // ─── 系统错误 (2xxx) ───
 const (
-	CodeDaemonNotReady  Code = "DAEMON_NOT_READY"  // Daemon 未就绪
-	CodeInternalError   Code = "INTERNAL_ERROR"    // 内部错误
-	CodeTimeout         Code = "TIMEOUT"            // 操作超时
-	CodeStorageError    Code = "STORAGE_ERROR"      // 存储错误
+	CodeDaemonNotReady      Code = "DAEMON_NOT_READY"      // Daemon 未就绪
+	CodeInternalError       Code = "INTERNAL_ERROR"        // 内部错误
+	CodeTimeout             Code = "TIMEOUT"               // 操作超时
+	CodeStorageError        Code = "STORAGE_ERROR"         // 存储错误
+	CodeRestartNotSupported Code = "RESTART_NOT_SUPPORTED" // 不支持自动重启（当前版本无替代进程拉起能力）
 )
 
 // ─── 安全错误 (3xxx) ───

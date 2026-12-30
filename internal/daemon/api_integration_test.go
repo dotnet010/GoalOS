@@ -44,7 +44,7 @@ func TestAllAPIEndpoints(t *testing.T) {
 		{"审计日志", "GET", "/api/goals/" + goalID + "/log", nil, 200},
 		{"事件导出", "GET", "/api/goals/" + goalID + "/events", nil, 200},
 		{"系统状态", "GET", "/api/system/status", nil, 200},
-		{"重启", "POST", "/api/system/restart", nil, 202},
+		{"重启", "POST", "/api/system/restart", nil, 501},
 		{"停止", "POST", "/api/system/stop", nil, 202},
 	}
 
