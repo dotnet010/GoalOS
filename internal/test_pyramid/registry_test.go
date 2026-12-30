@@ -1035,6 +1035,15 @@ func TestPyramidCLISkipRegexPrintsOnlyRegexAndFailsClosed(t *testing.T) {
 	}
 }
 
+func TestPyramidReleaseSmokeRequiresRepoRootRegression(t *testing.T) {
+	root := copyRealPyramidRepo(t)
+	replaceRepoFile(t, root, ".github/workflows/windows-daily.yml",
+		"|RepoRootCanonicalizesSymlinkedCheckout", "")
+	if err := ValidateAll(root); err == nil {
+		t.Fatal("移除 Ubuntu repoRoot 符号链接回归测试后，ValidateAll 必须失败")
+	}
+}
+
 func TestPyramidReleaseSmokeRequiresBwrapPrerequisite(t *testing.T) {
 	root := copyRealPyramidRepo(t)
 	replaceRepoFile(t, root, ".github/workflows/windows-daily.yml",

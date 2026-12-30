@@ -1,3 +1,5 @@
+//go:build !windows
+
 package pluginrunner
 
 import (
@@ -17,19 +19,19 @@ type darwinSeatbeltLaunch struct {
 
 func canonicalizeDarwinSeatbeltLaunch(ws, tmp, home, bin string, homeErr error) (darwinSeatbeltLaunch, error) {
 	if homeErr != nil {
-		return darwinSeatbeltLaunch{}, fmt.Errorf("resolve Darwin home: %w", homeErr)
+		return darwinSeatbeltLaunch{}, fmt.Errorf("resolve darwin home: %w", homeErr)
 	}
 	resolve := func(label, p string) (string, error) {
 		if strings.TrimSpace(p) == "" {
-			return "", fmt.Errorf("Darwin Seatbelt %s path is empty", label)
+			return "", fmt.Errorf("darwin Seatbelt %s path is empty", label)
 		}
 		absolute, err := filepath.Abs(p)
 		if err != nil {
-			return "", fmt.Errorf("make Darwin Seatbelt %s path absolute: %w", label, err)
+			return "", fmt.Errorf("make darwin Seatbelt %s path absolute: %w", label, err)
 		}
 		resolved, err := filepath.EvalSymlinks(absolute)
 		if err != nil {
-			return "", fmt.Errorf("canonicalize Darwin Seatbelt %s path: %w", label, err)
+			return "", fmt.Errorf("canonicalize darwin Seatbelt %s path: %w", label, err)
 		}
 		return resolved, nil
 	}

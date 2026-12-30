@@ -61,6 +61,10 @@ func smokeRepoRoot(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("abs repo root: %v", err)
 	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("canonicalize repo root: %v", err)
+	}
 	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
 		t.Fatalf("go.mod not found under repo root %s: %v", root, err)
 	}
@@ -529,7 +533,14 @@ func assertNoSourceOrGoToolchain(t *testing.T, home, installDir, repoRoot, daemo
 		if dir == "" {
 			continue
 		}
-		cleanDir := filepath.Clean(dir)
+		cleanDir, err := filepath.Abs(filepath.Clean(dir))
+		if err != nil {
+			t.Fatalf("make daemon PATH directory absolute: %s: %v", dir, err)
+		}
+		cleanDir, err = filepath.EvalSymlinks(cleanDir)
+		if err != nil {
+			t.Fatalf("canonicalize daemon PATH directory: %s: %v", dir, err)
+		}
 		rel, relErr := filepath.Rel(repoRoot, cleanDir)
 		if relErr == nil && (rel == "." || (filepath.IsLocal(rel) && !strings.HasPrefix(rel, ".."))) {
 			t.Fatalf("daemon PATH contains source checkout directory: %s (repoRoot=%s)", cleanDir, repoRoot)
@@ -539,6 +550,31 @@ func assertNoSourceOrGoToolchain(t *testing.T, home, installDir, repoRoot, daemo
 				t.Fatalf("daemon PATH contains Go toolchain binary: %s", filepath.Join(cleanDir, gn))
 			}
 		}
+	}
+}
+
+// assertCleanDaemonRuntimeTools makes missing sandbox/shell prerequisites fail
+// before daemon startup instead of surfacing later as a goal with no output.
+func assertCleanDaemonRuntimeTools(t *testing.T, daemonPATH string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	const name = "bwrap"
+	found := false
+	for _, dir := range strings.Split(daemonPATH, ":") {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("clean daemon PATH lacks executable %s: %s", name, daemonPATH)
+	}
+	info, err := os.Stat("/bin/sh")
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("packaged shell requires executable absolute /bin/sh: info=%v err=%v", info, err)
 	}
 }
 
@@ -565,6 +601,9 @@ func buildCleanDaemonEnv(t *testing.T, home, repoRoot string) ([]string, string)
 	}
 
 	goDir := filepath.Dir(smokeGoBin())
+	if resolved, err := filepath.EvalSymlinks(goDir); err == nil {
+		goDir = resolved
+	}
 	seen := map[string]bool{}
 	var cleanDirs []string
 	for _, d := range candidateDirs {
@@ -572,6 +611,13 @@ func buildCleanDaemonEnv(t *testing.T, home, repoRoot string) ([]string, string)
 			continue
 		}
 		abs, err := filepath.Abs(d)
+		if err != nil {
+			continue
+		}
+		// PATH entries can themselves alias the checkout (for example a bash
+		// found through a symlinked source path). Canonicalize every candidate,
+		// not just repoRoot, before applying the no-source containment check.
+		abs, err = filepath.EvalSymlinks(abs)
 		if err != nil {
 			continue
 		}
@@ -598,6 +644,37 @@ func buildCleanDaemonEnv(t *testing.T, home, repoRoot string) ([]string, string)
 		seen[abs] = true
 		cleanDirs = append(cleanDirs, abs)
 	}
+	// A system directory can contain both bwrap and Go (for example
+	// /usr/bin/{bwrap,go} on a hosted runner). Excluding that whole directory
+	// keeps Go out of the daemon environment but must not make the sandbox
+	// unavailable. Link only bwrap into the isolated HOME; the plugin invokes
+	// the sandbox-visible absolute /bin/sh, so no host-only sh link is needed.
+	if runtime.GOOS != "windows" {
+		source, lookupErr := exec.LookPath("bwrap")
+		if lookupErr == nil { // The positive smoke asserts this prerequisite explicitly.
+			runtimeToolDir := filepath.Join(home, ".release-smoke-runtime-bin")
+			if err := os.MkdirAll(runtimeToolDir, 0o700); err != nil {
+				t.Fatalf("mkdir isolated runtime tool directory: %v", err)
+			}
+			source, err := filepath.EvalSymlinks(source)
+			if err != nil {
+				t.Fatalf("resolve release smoke bwrap: %v", err)
+			}
+			source, err = filepath.Abs(source)
+			if err != nil {
+				t.Fatalf("make release smoke bwrap absolute: %v", err)
+			}
+			rel, relErr := filepath.Rel(repoRoot, source)
+			if relErr == nil && filepath.IsLocal(rel) {
+				t.Fatalf("release smoke bwrap resolves inside source checkout: %s", source)
+			}
+			if err := os.Symlink(source, filepath.Join(runtimeToolDir, "bwrap")); err != nil {
+				t.Fatalf("link isolated release smoke bwrap: %v", err)
+			}
+			cleanDirs = append([]string{runtimeToolDir}, cleanDirs...)
+		}
+	}
+
 	sep := ":"
 	if runtime.GOOS == "windows" {
 		sep = ";"
@@ -1031,6 +1108,7 @@ func TestReleaseSmoke_DaemonGoalShellExecution(t *testing.T) {
 	writeSmokeDaemonConfig(t, home, port, fakeSrv.URL+"/v1")
 	env, cleanPath := buildCleanDaemonEnv(t, home, repoRoot)
 	assertNoSourceOrGoToolchain(t, home, installDir, repoRoot, cleanPath)
+	assertCleanDaemonRuntimeTools(t, cleanPath)
 
 	dp, err := launchDaemon(daemonPath, home, env, filepath.Join(home, "daemon-stdout.log"))
 	if err != nil {

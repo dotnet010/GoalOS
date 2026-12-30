@@ -206,8 +206,8 @@ func TestShellCmdExactShellFlags(t *testing.T) {
 			t.Fatalf("Windows 必须使用 cmd.exe /D /S /C 且命令原样: cl=%q args=%v", cl, cmd.Args)
 		}
 	} else {
-		if len(cmd.Args) != 3 || cmd.Args[0] != "sh" || cmd.Args[1] != "-c" || cmd.Args[2] != cmdStr {
-			t.Fatalf("Unix shell argv 必须精确为 [sh -c <cmdStr>]: %v", cmd.Args)
+		if len(cmd.Args) != 3 || cmd.Args[0] != "/bin/sh" || cmd.Args[1] != "-c" || cmd.Args[2] != cmdStr {
+			t.Fatalf("Unix shell argv 必须精确为 [/bin/sh -c <cmdStr>]，不得依赖宿主 PATH: %v", cmd.Args)
 		}
 	}
 }

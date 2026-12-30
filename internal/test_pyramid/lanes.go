@@ -679,7 +679,7 @@ func validateReleaseSmokeJob(j workflowJobEntry) error {
 	if strOrEmpty(j.steps[3]["shell"]) != "bash" || !hasRun3 || strings.TrimSpace(code3) != "bash scripts/check_test_pyramid.sh" {
 		return fmt.Errorf("%s step #3 must run bash scripts/check_test_pyramid.sh", where)
 	}
-	for idx, name := range []string{"TestReleaseSmoke_(PackageLayoutAndSignatures|MissingPluginStartupFails|ZeroPluginStartupFails|BadSignatureStartupFails)", "TestReleaseSmoke_DaemonGoalShellExecution"} {
+	for idx, name := range []string{"TestReleaseSmoke_(PackageLayoutAndSignatures|RepoRootCanonicalizesSymlinkedCheckout|MissingPluginStartupFails|ZeroPluginStartupFails|BadSignatureStartupFails)", "TestReleaseSmoke_DaemonGoalShellExecution"} {
 		stepIndex := idx + 4
 		st := j.steps[stepIndex]
 		code, hasRun := stepRunCode(st)
