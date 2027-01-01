@@ -3,7 +3,7 @@
 // 动机: docker-publish 的 bash+jq 步骤在 Linux 可用；Windows 每日构建的
 // PowerShell 等价实现静默失效。统一为 go run 工具（仅依赖标准库，任意工作目录可运行）。
 //
-// 行为: 支持 -root（默认 plugins）与 -goos（默认宿主 runtime.GOOS）。遍历全部插件类型
+// 行为: 支持 -root（默认 bin/plugins，避免改写源清单）与 -goos（默认宿主 runtime.GOOS）。遍历全部插件类型
 // （capability/agent/channel）与候选插件目录，先全量读取/解析 manifest 并按目标 GOOS 解析
 // 最终二进制（Windows 用 .exe 且不回落扩展名诱饵；非 Windows 用裸名；IsLocal 且常规文件），
 // 计算产物实际 SHA-256 回写 signature（保留 binary 等其余 manifest 字段不变）。
@@ -42,7 +42,7 @@ func main() {
 
 func run(args []string) error {
 	fset := flag.NewFlagSet("update_plugin_signatures", flag.ContinueOnError)
-	root := fset.String("root", "plugins", "plugins root directory or plugin type directory")
+	root := fset.String("root", "bin/plugins", "signed artifact plugins root directory or plugin type directory")
 	goos := fset.String("goos", runtime.GOOS, "target GOOS for binary resolution (windows resolves .exe)")
 	if err := fset.Parse(args); err != nil {
 		return err

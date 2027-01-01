@@ -2,6 +2,7 @@
 .gitignore
 tmp/
 dist/
+bin/
 *.log
 goalos
 goalos.exe

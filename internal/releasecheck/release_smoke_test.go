@@ -464,6 +464,9 @@ func TestReleaseSmoke_PackageLayoutAndSignatures(t *testing.T) {
 				if err := json.Unmarshal(srcRaw, &srcM); err != nil {
 					t.Fatal(err)
 				}
+				if _, present := srcM["signature"]; present {
+					t.Errorf("source manifest %s must remain unsigned; signed manifests belong only to build artifacts", manifestRel)
+				}
 				if m["binary"] != srcM["binary"] {
 					t.Errorf("%s manifest binary changed: got %v want %v (Windows manifest logical binary must remain extensionless)", archiveManifestRel, m["binary"], srcM["binary"])
 				}

@@ -9,13 +9,15 @@ import (
 // TestReleaseReadiness_All 发布前完整检查。CI 中强制执行。
 func TestReleaseReadiness_All(t *testing.T) {
 	repoRoot := "../.." // GoalOS/
-	pluginsDir := repoRoot + "/plugins/capability"
+	pluginsDir := repoRoot + "/bin/plugins/capability"
 
 	results, err := releasecheck.RunAll(repoRoot, pluginsDir)
 	if err != nil {
 		for _, r := range results {
 			status := "PASS"
-			if !r.Passed { status = "FAIL" }
+			if !r.Passed {
+				status = "FAIL"
+			}
 			t.Logf("  [%s] %s: %s", status, r.Name, r.Detail)
 		}
 		t.Fatalf("发布就绪检查失败: %v", err)

@@ -203,9 +203,9 @@ func TestUpdatePluginSignatures_RootGoosAndTypes(t *testing.T) {
 		}
 	})
 
-	t.Run("no-argument host default still signs host plugins from cwd plugins root", func(t *testing.T) {
+	t.Run("no-argument host default signs generated bin plugins", func(t *testing.T) {
 		tmp := t.TempDir()
-		pdir := filepath.Join(tmp, "plugins", "capability", "shell-executor")
+		pdir := filepath.Join(tmp, "bin", "plugins", "capability", "shell-executor")
 		binField := "./plugin-shell"
 		onDisk := "plugin-shell"
 		if runtime.GOOS == "windows" {
@@ -218,7 +218,7 @@ func TestUpdatePluginSignatures_RootGoosAndTypes(t *testing.T) {
 		}
 		out, err := runSignerCLI(t, tmp)
 		if err != nil {
-			t.Fatalf("no-arg signer must keep working for host plugins, got %v\n%s", err, out)
+			t.Fatalf("no-arg signer must keep working for generated host plugins, got %v\n%s", err, out)
 		}
 		m := readSignerManifest(t, manifest)
 		if m["signature"] != sha256String(binBytes) {
@@ -229,11 +229,11 @@ func TestUpdatePluginSignatures_RootGoosAndTypes(t *testing.T) {
 
 func TestUpdatePluginSignatures_FailClosed(t *testing.T) {
 	cases := []struct {
-		name        string
-		goos        string
-		wantErr     string
-		removeGood  bool
-		setup       func(t *testing.T, root string)
+		name       string
+		goos       string
+		wantErr    string
+		removeGood bool
+		setup      func(t *testing.T, root string)
 	}{
 		{
 			name:    "windows missing .exe must not fall back to extensionless bait",

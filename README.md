@@ -241,7 +241,7 @@ go build -o goalos-daemon ./cmd/goalos/
 go build -o goalos-cli ./cmd/goalos-cli/
 
 # Host plugin binaries + fail-closed host signature refresh
-# (go run scripts/update_plugin_signatures.go with no flags defaults to -root plugins -goos <host>)
+# (go run scripts/update_plugin_signatures.go with no flags defaults to -root bin/plugins -goos <host>)
 make build-plugins
 
 # Complete release archives with staged plugins and exact final-byte signatures -> ./dist

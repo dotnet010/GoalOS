@@ -29,16 +29,26 @@ jobs:
         # pwsh/bash 双兼容——本 job 默认 pwsh，内联 `VAR=x cmd` 形态不可用）。
         env:
           CGO_ENABLED: "0"
+        shell: bash
         run: |
-          go build -trimpath -buildvcs=false -o ./plugins/capability/shell-executor/plugin-shell.exe ./cmd/plugin-shell
-          go build -trimpath -buildvcs=false -o ./plugins/capability/websearch/plugin-websearch.exe ./cmd/plugin-websearch
+          set -euo pipefail
+          mkdir -p bin/plugins/capability/shell-executor bin/plugins/capability/websearch
+          go build -trimpath -buildvcs=false -o ./bin/plugins/capability/shell-executor/plugin-shell.exe ./cmd/plugin-shell
+          go build -trimpath -buildvcs=false -o ./bin/plugins/capability/websearch/plugin-websearch.exe ./cmd/plugin-websearch
+          for manifest in plugins/*/*/plugin.json; do
+            [ -f "$manifest" ] || { echo "no source plugin manifests found" >&2; exit 1; }
+            rel=${manifest#plugins/}
+            dest="bin/plugins/$rel"
+            mkdir -p "$(dirname "$dest")"
+            cp "$manifest" "$dest"
+          done
 
-      - name: List plugin dirs (diagnostic)
+      - name: List plugin artifact dirs (diagnostic)
         shell: pwsh
-        run: Get-ChildItem -Recurse plugins/capability | Select-Object FullName, Length
+        run: Get-ChildItem -Recurse bin/plugins/capability | Select-Object FullName, Length
 
-      - name: Update plugin signatures (Go 工具——跨平台，与 Linux 行为一致)
-        run: go run scripts/update_plugin_signatures.go
+      - name: Update plugin artifact signatures (Go 工具——跨平台，与 Linux 行为一致)
+        run: go run scripts/update_plugin_signatures.go -root bin/plugins
 
       - name: Vet
         run: go vet ./...

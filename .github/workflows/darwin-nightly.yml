@@ -32,6 +32,10 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Build plugin artifacts (releasecheck prerequisite)
+        shell: bash
+        run: make build-plugins
+
       - name: Semantic analyzers（Darwin 构建选择面）
         shell: bash
         run: |

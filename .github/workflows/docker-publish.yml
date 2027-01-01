@@ -44,16 +44,25 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
-          go build -trimpath -buildvcs=false -o ./plugins/capability/shell-executor/plugin-shell ./cmd/plugin-shell
-          go build -trimpath -buildvcs=false -o ./plugins/capability/websearch/plugin-websearch ./cmd/plugin-websearch
+          set -euo pipefail
+          mkdir -p bin/plugins/capability/shell-executor bin/plugins/capability/websearch
+          go build -trimpath -buildvcs=false -o ./bin/plugins/capability/shell-executor/plugin-shell ./cmd/plugin-shell
+          go build -trimpath -buildvcs=false -o ./bin/plugins/capability/websearch/plugin-websearch ./cmd/plugin-websearch
+          for manifest in plugins/*/*/plugin.json; do
+            [ -f "$manifest" ] || { echo "no source plugin manifests found" >&2; exit 1; }
+            rel=${manifest#plugins/}
+            dest="bin/plugins/$rel"
+            mkdir -p "$(dirname "$dest")"
+            cp "$manifest" "$dest"
+          done
 
-      - name: Update plugin signatures (Go 工具——跨平台，与 Windows 每日构建/make ci 同源)
+      - name: Update plugin artifact signatures (Go 工具——跨平台，与 Windows 每日构建/make ci 同源)
         run: |
           # CI-built binaries have different SHA256 than local builds.
-          # Update plugin.json signatures so releasecheck passes.
+          # Sign only generated plugin.json copies so releasecheck passes without modifying source manifests.
           # 统一走 scripts/update_plugin_signatures.go（该工具的创建动机即消灭
           # 本步骤曾经的 bash+jq 双实现）；无插件更新时工具 exit 1 形成硬闸口。
-          go run scripts/update_plugin_signatures.go
+          go run scripts/update_plugin_signatures.go -root bin/plugins
 
       - name: Vet
         run: go vet ./...

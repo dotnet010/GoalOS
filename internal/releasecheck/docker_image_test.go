@@ -28,8 +28,9 @@ func TestDockerfile_InstallsSignedPluginsAndEntrypoint(t *testing.T) {
 		"./cmd/plugin-shell",
 		"./cmd/plugin-websearch",
 		"go run scripts/update_plugin_signatures.go",
+		"for manifest in plugins/*/*/plugin.json",
 		"bubblewrap",
-		"/build/plugins",
+		"/build/bin/plugins",
 		"/app/plugins",
 		"goalos-docker-entrypoint",
 		"http://localhost:${GOALOS_PORT}/api/health",
@@ -37,6 +38,13 @@ func TestDockerfile_InstallsSignedPluginsAndEntrypoint(t *testing.T) {
 		if !strings.Contains(dockerfile, required) {
 			t.Errorf("Dockerfile 缺少插件运行契约 %q", required)
 		}
+	}
+	dockerignore, err := os.ReadFile(filepath.Join(root, ".dockerignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dockerignore), "bin/") {
+		t.Error("Docker build context must exclude host bin artifacts")
 	}
 	entrypoint, err := os.ReadFile(filepath.Join(root, "scripts", "docker_entrypoint.sh"))
 	if err != nil {

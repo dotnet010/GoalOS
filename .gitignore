@@ -1,6 +1,8 @@
 # GoalOS gitignore
 
 # ─── 编译产物 ───
+/bin/
+/dist/
 /goalos-daemon
 /goalos
 /goalos-cli

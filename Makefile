@@ -28,6 +28,8 @@ endif
 
 # VETTOOL：CI 语义分析器（裸可变 map R-1461 + Skeleton 合规 R-1473）。
 VETTOOL := bin/goalos-vettool$(EXE_EXT)
+# 插件构建产物与源清单分离：plugins/ 只保存无签名源清单；签名仅写 bin/plugins。
+PLUGIN_ARTIFACT_DIR := bin/plugins
 
 build:
 	go build ./...
@@ -104,8 +106,8 @@ all: lint race deadcode test build
 # 会议 #198 D22 R-1157: build-xinchuang 接入 make ci 交叉编译检查
 # （linux/amd64+xinchuang 信创变体, -tags xinchuang 显式传参）。
 # build-plugins：宿主插件产物 + 签名刷新（发布规范 #9 本地签名一致性）。
-# 保留无参 `go run scripts/update_plugin_signatures.go` 宿主行为（默认 -root plugins、-goos 宿主 GOOS），
-# 工具现已 fail-closed：遍历全部插件类型，缺失二进制/坏 manifest/写入失败/零插件一律非零退出，绝不部分成功。
+# plugins/ 中的源清单不携带签名；先把无签名清单复制到 bin/plugins，再用现有
+# fail-closed 工具对最终二进制签名。缺失二进制/坏 manifest/写入失败/零插件仍非零退出。
 # **显式前置目标**（2026-09-10 PM 指令(2)）：内部测试闸口 TestReleaseReadiness_All
 # （internal/releasecheck 的 plugin-signatures 项）要求插件二进制已构建——缺则
 # `[FAIL] plugin-signatures: binary not found`，且红因**与构建标签无关**。
@@ -119,9 +121,16 @@ build-analyzers:
 
 build-plugins:
 	@echo "=== Building plugins (releasecheck 前置——发布规范 #9 本地签名一致性) ==="
-	@CGO_ENABLED=0 go build -trimpath -buildvcs=false -o plugins/capability/shell-executor/plugin-shell$(EXE_EXT) ./cmd/plugin-shell
-	@CGO_ENABLED=0 go build -trimpath -buildvcs=false -o plugins/capability/websearch/plugin-websearch$(EXE_EXT) ./cmd/plugin-websearch
-	@go run scripts/update_plugin_signatures.go
+	@rm -rf $(PLUGIN_ARTIFACT_DIR)
+	@mkdir -p $(PLUGIN_ARTIFACT_DIR)/capability/shell-executor $(PLUGIN_ARTIFACT_DIR)/capability/websearch
+	@CGO_ENABLED=0 go build -trimpath -buildvcs=false -o $(PLUGIN_ARTIFACT_DIR)/capability/shell-executor/plugin-shell$(EXE_EXT) ./cmd/plugin-shell
+	@CGO_ENABLED=0 go build -trimpath -buildvcs=false -o $(PLUGIN_ARTIFACT_DIR)/capability/websearch/plugin-websearch$(EXE_EXT) ./cmd/plugin-websearch
+	@set -e; for manifest in plugins/*/*/plugin.json; do \
+		[ -f "$$manifest" ] || { echo "build-plugins: no source plugin manifests found" >&2; exit 1; }; \
+		rel=$${manifest#plugins/}; dest="$(PLUGIN_ARTIFACT_DIR)/$$rel"; \
+		mkdir -p "$$(dirname "$$dest")"; cp "$$manifest" "$$dest"; \
+	done
+	@go run scripts/update_plugin_signatures.go -root $(PLUGIN_ARTIFACT_DIR)
 
 ci: lint build
 	@$(MAKE) build-plugins
@@ -148,10 +157,10 @@ ci: lint build
 	@go test -count=1 -timeout 180s -race ./...
 	@echo "=== CI ALL GREEN ==="
 
-install-plugin:
+install-plugin: build-plugins
 	@mkdir -p ~/.goalos/plugins/capability/websearch
-	CGO_ENABLED=0 go build -trimpath -buildvcs=false -o ~/.goalos/plugins/capability/websearch/plugin-websearch ./cmd/plugin-websearch/
-	cp plugins/capability/websearch/plugin.json ~/.goalos/plugins/capability/websearch/
+	cp $(PLUGIN_ARTIFACT_DIR)/capability/websearch/plugin-websearch$(EXE_EXT) ~/.goalos/plugins/capability/websearch/
+	cp $(PLUGIN_ARTIFACT_DIR)/capability/websearch/plugin.json ~/.goalos/plugins/capability/websearch/
 	@echo "Plugin installed to ~/.goalos/plugins/capability/websearch/"
 
 daemon:

@@ -241,7 +241,7 @@ go build -o goalos-daemon ./cmd/goalos/
 go build -o goalos-cli ./cmd/goalos-cli/
 
 # 宿主插件二进制 + fail-closed 宿主签名刷新
-# （无参 go run scripts/update_plugin_signatures.go 默认 -root plugins -goos <宿主>）
+# （无参 go run scripts/update_plugin_signatures.go 默认 -root bin/plugins -goos <宿主>）
 make build-plugins
 
 # 含插件目录与精确最终字节签名的完整发布包 -> ./dist
