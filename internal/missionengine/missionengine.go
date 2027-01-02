@@ -390,8 +390,8 @@ func (e *Engine) handlePlanRequested(evt events.Event) error {
 	e.pushProgress(evt.GoalID, "Plan", "LLM 正在生成执行计划...")
 	t.StageStart("Agent.Plan")
 	graph, err := agent.Plan(criteria, analysis, flowName, ctx)
-	// B13: Plan 失败→尝试回退 Provider
-	if err != nil && fallbackAgent != nil {
+	// B13: Provider 故障可回退；模型修正机会耗尽的图校验错误必须终态拒绝。
+	if err != nil && fallbackAgent != nil && !errors.Is(err, errPlanCorrectionExhausted) {
 		log.Printf("[MissionEngine] Plan failed with primary agent: %v — trying fallback", err)
 		graph, err = fallbackAgent.Plan(criteria, analysis, flowName, ctx)
 	}
@@ -528,6 +528,11 @@ func (e *Engine) publishGraph(goalID string, graph *MissionGraph) {
 }
 
 func (e *Engine) validate(g *MissionGraph) error {
+	return validateMissionGraph(g)
+}
+
+// validateMissionGraph 是 GoalAgent 修正闭环与 Engine 发布前防御共用的唯一校验实现。
+func validateMissionGraph(g *MissionGraph) error {
 	if g == nil {
 		return errEmptyGraph
 	}

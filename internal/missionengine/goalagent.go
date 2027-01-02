@@ -23,6 +23,10 @@ import (
 	"github.com/goalos/goalos/internal/llm"
 )
 
+// errPlanCorrectionExhausted 标记模型已用完唯一一次图修正机会。
+// Engine 不得把这种终态校验失败当作 Provider 故障转入 fallback 重新规划。
+var errPlanCorrectionExhausted = errors.New("MissionGraph 一次修正后仍无效")
+
 // Verifier 是代码验证接口（v0.1.0 R-372）。
 // MultiLLMVerifier（scheduler 包）通过适配器实现此接口。
 type Verifier interface {
@@ -282,6 +286,7 @@ func (g *GoalAgent) planInternal(goal string, flowName string, ctx Context) (*Mi
 
 	// R-835: LLM 调用期间每 2s 推送心跳——证明系统在工作
 	stopHeartbeat := make(chan struct{})
+	defer close(stopHeartbeat)
 	if g.bus != nil {
 		go func() {
 			ticker := time.NewTicker(2 * time.Second)
@@ -299,24 +304,61 @@ func (g *GoalAgent) planInternal(goal string, flowName string, ctx Context) (*Mi
 			}
 		}()
 	}
-	response, err := g.llm.Chat(planCtx, req)
-	close(stopHeartbeat) // R-835: 停止心跳
+
+	graph, response, err := g.requestPlan(planCtx, req, ctx.GoalID)
 	if err != nil {
-		return nil, fmt.Errorf("LLM 调用失败: %w", err)
+		return nil, err
+	}
+	validationErr := validateMissionGraph(graph)
+	if validationErr == nil {
+		return graph, nil
 	}
 
-	g.trackTokens(ctx.GoalID, response)
+	// 无效图不进入执行层。把真实校验错误关联到原 tool call，给模型且仅给一次修正机会。
+	toolResult, err := json.Marshal(map[string]string{
+		"status":      "rejected",
+		"error":       validationErr.Error(),
+		"instruction": "请修正后重新调用 plan_goal；MissionGraph 必须是无环图，不得原样重试。",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("编码 MissionGraph 校验 tool result: %w", err)
+	}
+	call := response.ToolCalls[0]
+	req.Messages = append(req.Messages,
+		llm.Message{Role: llm.RoleAssistant, Content: response.Content, ToolCalls: []llm.ToolCall{call}},
+		llm.Message{Role: llm.RoleTool, ToolCallID: call.ID, ToolName: llm.PlanGoalToolName, Content: string(toolResult)},
+	)
+	log.Printf("[GoalAgent] MissionGraph validation failed; requesting one correction: %v", validationErr)
+
+	graph, _, err = g.requestPlan(planCtx, req, ctx.GoalID)
+	if err != nil {
+		return nil, fmt.Errorf("LLM 修正规划失败: %w", err)
+	}
+	if err := validateMissionGraph(graph); err != nil {
+		return nil, fmt.Errorf("%w: %w", errPlanCorrectionExhausted, err)
+	}
+	return graph, nil
+}
+
+// requestPlan 执行一次结构化规划请求并解析响应；图校验由调用方统一执行。
+func (g *GoalAgent) requestPlan(planCtx context.Context, req *llm.ChatRequest, goalID string) (*MissionGraph, *llm.ChatResponse, error) {
+	response, err := g.llm.Chat(planCtx, req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("LLM 调用失败: %w", err)
+	}
+
+	g.trackTokens(goalID, response)
 	content, err := planToolArguments(response)
 	if err != nil {
 		var toolCallErr *PlanToolCallError
 		if response.StopReason == llm.StopReasonLength && errors.As(err, &toolCallErr) {
 			err = &PlanResponseTruncated{Err: toolCallErr}
 		}
-		return nil, fmt.Errorf("LLM 规划响应不符合结构化 tool calling 协议: %w", err)
+		return nil, response, fmt.Errorf("LLM 规划响应不符合结构化 tool calling 协议: %w", err)
 	}
 	log.Printf("[GoalAgent] LLM tool call (%d chars): %.200s", len(content), content)
 	// 完整原始输出写入文件——用于调试
-	rawFile, rawErr := writeRawOutput(ctx.GoalID, content)
+	rawFile, rawErr := writeRawOutput(goalID, content)
 	if rawErr != nil {
 		log.Printf("[GoalAgent] 原始输出写盘失败: %v", rawErr)
 	}
@@ -330,18 +372,18 @@ func (g *GoalAgent) planInternal(goal string, flowName string, ctx Context) (*Mi
 			err, len(content), content)
 		// [FIXED] 直接返回解析错误，不调用 fallbackPlan
 		if rawFile == "" {
-			return nil, fmt.Errorf("解析 LLM 响应失败: %w（原始输出写盘失败，见上方日志）", err)
+			return nil, response, fmt.Errorf("解析 LLM 响应失败: %w（原始输出写盘失败，见上方日志）", err)
 		}
-		return nil, fmt.Errorf("解析 LLM 响应失败: %w。完整原始输出见 %s", err, rawFile)
+		return nil, response, fmt.Errorf("解析 LLM 响应失败: %w。完整原始输出见 %s", err, rawFile)
 	}
 	// [FIXED] 验证图不为空
 	if graph == nil {
-		return nil, fmt.Errorf("LLM 返回了空的 MissionGraph")
+		return nil, response, fmt.Errorf("LLM 返回了空的 MissionGraph")
 	}
 	if len(graph.Nodes) == 0 {
-		return nil, fmt.Errorf("LLM 返回了空的节点列表")
+		return nil, response, fmt.Errorf("LLM 返回了空的节点列表")
 	}
-	return graph, nil
+	return graph, response, nil
 }
 
 // PlanToolCallError 表示规划响应违反结构化 tool calling 契约。
