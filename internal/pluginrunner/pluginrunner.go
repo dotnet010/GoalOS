@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goalos/goalos/internal/eventbus"
@@ -25,6 +28,18 @@ type TokenVerifier interface {
 	VerifyToken(tokenStr string) (*governance.TokenClaims, error)
 }
 
+const (
+	PluginStartupTimeoutHint         = "插件启动超时；麒麟系统请按使用说明对应章节调整"
+	defaultPluginStartupProbeTimeout = 30 * time.Second
+)
+
+type PluginStartupStatus struct {
+	Name      string `json:"name"`
+	Available bool   `json:"available"`
+	TimedOut  bool   `json:"timed_out"`
+	Reason    string `json:"reason,omitempty"`
+}
+
 // Runner manages Plugin subprocess lifecycle.
 type Runner struct {
 	bus           *eventbus.EventBus
@@ -32,6 +47,11 @@ type Runner struct {
 	secretKey     []byte
 	tokenVerifier TokenVerifier // R-660: 支持撤销检查的 Token 验证器
 	seq           int
+
+	startupProbe        func(DiscoveredPlugin) (func(), error)
+	startupProbeTimeout time.Duration
+	startupMu           sync.RWMutex
+	startupStates       map[string]PluginStartupStatus
 
 	// v0.3.1 执行门（R-1640-2 激活——会议 #255/#257）：
 	contractVerifier *goalosruntime.ContractVerifier // 契约验证强制门（验签/时效/吊销/ProfileDigest/字段）
@@ -61,12 +81,15 @@ func New(bus *eventbus.EventBus, secretKey []byte, tokenVerifier TokenVerifier) 
 		}
 		pluginsDir = home + "/.goalos/plugins"
 	}
-	return &Runner{
+	runner := &Runner{
 		bus:           bus,
 		discovery:     NewPluginDiscovery(pluginsDir),
 		secretKey:     secretKey,
 		tokenVerifier: tokenVerifier,
 	}
+	runner.startupProbe = probePluginStartup
+	runner.startupProbeTimeout = defaultPluginStartupProbeTimeout
+	return runner
 }
 
 // Start subscribes to ActionApproved, discovers and loads Plugins.
@@ -74,30 +97,143 @@ func (r *Runner) Start() {
 	r.bus.Subscribe(events.TypeActionApproved, r.handleActionApproved)
 
 	// 扫描 plugins/ 目录，发现已安装的 Plugin
-	if err := r.discovery.Refresh(); err != nil {
-		log.Printf("[PluginRunner] discovery refresh: %v", err)
+	if r.discovery.pluginsDir != "" {
+		if err := r.discovery.Refresh(); err != nil {
+			log.Printf("[PluginRunner] discovery refresh: %v", err)
+		}
 	}
 	plugins := r.discovery.List()
 	log.Printf("[PluginRunner] started, discovered %d plugins", len(plugins))
 	for _, p := range plugins {
 		log.Printf("[PluginRunner]   %s/%s (v%s) — %v", p.Manifest.Type, p.Manifest.Name, p.Manifest.Version, p.Manifest.DeclaredCapabilities)
 	}
+	if r.startupProbe != nil {
+		r.probeStartupPlugins(plugins)
+	}
+}
+
+func (r *Runner) probeStartupPlugins(plugins []DiscoveredPlugin) {
+	r.startupMu.Lock()
+	r.startupStates = make(map[string]PluginStartupStatus, len(plugins))
+	r.startupMu.Unlock()
+	done := make(chan struct{})
+	for _, p := range plugins {
+		go func(p DiscoveredPlugin) {
+			r.probeStartupPlugin(p)
+			done <- struct{}{}
+		}(p)
+	}
+	for range plugins {
+		<-done
+	}
+}
+
+func (r *Runner) probeStartupPlugin(p DiscoveredPlugin) {
+	resultCh := make(chan struct{}, 1)
+	var cleanup func()
+	var err error
+	go func() {
+		cleanup, err = r.startupProbe(p)
+		resultCh <- struct{}{}
+	}()
+	timer := time.NewTimer(r.startupProbeTimeout)
+	defer timer.Stop()
+	select {
+	case <-resultCh:
+		status := PluginStartupStatus{Name: p.Manifest.Name, Available: err == nil}
+		if err != nil {
+			status.Reason = err.Error()
+			log.Printf("[PluginRunner] plugin %s startup unavailable: %v", p.Manifest.Name, err)
+		}
+		r.setStartupStatus(p.PluginDir, status)
+		if cleanup != nil {
+			go cleanup()
+		}
+	case <-timer.C:
+		r.setStartupStatus(p.PluginDir, PluginStartupStatus{Name: p.Manifest.Name, TimedOut: true, Reason: PluginStartupTimeoutHint})
+		log.Printf("[PluginRunner] plugin %s startup timeout: %s", p.Manifest.Name, PluginStartupTimeoutHint)
+		go func() {
+			<-resultCh
+			if cleanup != nil {
+				cleanup()
+			}
+		}()
+	}
+}
+
+func (r *Runner) setStartupStatus(key string, status PluginStartupStatus) {
+	r.startupMu.Lock()
+	r.startupStates[key] = status
+	r.startupMu.Unlock()
+}
+
+func (r *Runner) startupStatus(key string) PluginStartupStatus {
+	r.startupMu.RLock()
+	defer r.startupMu.RUnlock()
+	return r.startupStates[key]
+}
+
+var startupProcessForProbe = startSandboxedPlugin
+
+func probePluginStartup(p DiscoveredPlugin) (func(), error) {
+	base, err := os.MkdirTemp("", "goalos_startup_probe_")
+	if err != nil {
+		return nil, fmt.Errorf("startup probe workspace: %w", err)
+	}
+	cfg := ExecConfig{BinaryPath: p.BinaryPath, WorkDir: filepath.Join(base, "workspace"), TmpDir: filepath.Join(base, "tmp")}
+	var proc *pluginProcess
+	cleanup := func() {
+		if proc != nil {
+			proc.finish()
+		}
+		if err := os.RemoveAll(base); err != nil {
+			log.Printf("[PluginRunner] startup probe cleanup %s: %v", p.Manifest.Name, err)
+		}
+	}
+	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
+		return cleanup, fmt.Errorf("startup probe workspace: %w", err)
+	}
+	if err := os.MkdirAll(cfg.TmpDir, 0o700); err != nil {
+		return cleanup, fmt.Errorf("startup probe tmp: %w", err)
+	}
+	action := ActionRequest{}
+	if i := slices.IndexFunc(p.Manifest.DeclaredCapabilities, func(c string) bool { return strings.HasPrefix(c, "shell.") }); i >= 0 {
+		action.ActionType = p.Manifest.DeclaredCapabilities[i]
+	}
+	proc, err = startupProcessForProbe(cfg, filepath.Base(base), isShellExecutorPlugin(cfg, action))
+	return cleanup, err
 }
 
 // FindManifestEndpoints 按 actionType 查插件声明的网络出站白名单（R-1645-2——
 // D-2 断点闭合：scheduler 发布 ActionScheduled 的 target_endpoints 数据源；
 // 未命中/未声明=空集——签发侧公网保守兜底语义不变）。
 func (r *Runner) FindManifestEndpoints(actionType string) []string {
-	m := r.discovery.FindManifestByAction(actionType)
-	if m == nil {
+	p := r.discovery.Find(actionType)
+	if p == nil || (r.startupProbe != nil && !r.startupStatus(p.PluginDir).Available) {
 		return nil
 	}
-	return m.NetworkAllowlist
+	return p.Manifest.NetworkAllowlist
 }
 
 // DiscoveredPlugins returns the list of discovered plugins (for capability registration).
 func (r *Runner) DiscoveredPlugins() []DiscoveredPlugin {
-	return r.discovery.List()
+	plugins := r.discovery.List()
+	if r.startupProbe == nil {
+		return plugins
+	}
+	return slices.DeleteFunc(slices.Clone(plugins), func(p DiscoveredPlugin) bool { return !r.startupStatus(p.PluginDir).Available })
+}
+
+func (r *Runner) StartupStatuses() []PluginStartupStatus {
+	statuses := make([]PluginStartupStatus, 0, len(r.discovery.List()))
+	r.startupMu.RLock()
+	defer r.startupMu.RUnlock()
+	for _, p := range r.discovery.List() {
+		if status, ok := r.startupStates[p.PluginDir]; ok {
+			statuses = append(statuses, status)
+		}
+	}
+	return statuses
 }
 
 func (r *Runner) handleActionApproved(evt events.Event) error {
@@ -211,6 +347,9 @@ func (r *Runner) executeAction(evt events.Event) (execResult, error) {
 	plugin := r.discovery.Find(actionType)
 	if plugin == nil {
 		return execResult{}, fmt.Errorf("no plugin found for action type: %s", actionType)
+	}
+	if r.startupProbe != nil && !r.startupStatus(plugin.PluginDir).Available {
+		return execResult{}, fmt.Errorf("plugin startup unavailable: %s: %s", plugin.Manifest.Name, r.startupStatus(plugin.PluginDir).Reason)
 	}
 
 	// ─── v0.3.1 Runtime 执行门（R-1640-2 激活）───

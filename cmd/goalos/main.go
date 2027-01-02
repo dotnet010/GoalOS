@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -478,7 +480,7 @@ func main() {
 	})
 
 	reloader := newConfigReloadCoordinator(api, cfg, bus, missionEng, home+"/.goalos/config/daemon.yaml")
-	mux := buildHTTPMux(api, sse, cfg, bus, missionEng, home, reloader)
+	mux := withPluginStartupHealth(buildHTTPMux(api, sse, cfg, bus, missionEng, home, reloader), runner.StartupStatuses)
 	// 点火测试发现（2026-08-17）: TCP 端口占用必须同步大声失败——先 net.Listen
 	// 绑定，再启动 Serve goroutine 与 UDS 通道。此前 ListenAndServe 在 goroutine 内
 	// 异步 EADDRINUSE→log.Fatalf，进程在 UDS 监听器创建之后才死——残留
@@ -566,6 +568,47 @@ func newDaemonShutdownContext(api *daemon.Handler) (context.Context, context.Can
 // R-1378/R-1322: 治理面（审批族）UDS-only——本 TCP 面不注册审批族路由，
 // 治理面见 buildUDSMux（UDS 通道）。
 // 抽取为独立函数：契约测试直测真实路由表（R-1372）。
+type pluginStartupHealthCapture struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (c *pluginStartupHealthCapture) Header() http.Header         { return c.header }
+func (c *pluginStartupHealthCapture) WriteHeader(status int)      { c.status = status }
+func (c *pluginStartupHealthCapture) Write(p []byte) (int, error) { return c.body.Write(p) }
+
+func withPluginStartupHealth(next http.Handler, statusesFn func() []pluginrunner.PluginStartupStatus) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		statuses := statusesFn()
+		if !slices.ContainsFunc(statuses, func(s pluginrunner.PluginStartupStatus) bool { return s.TimedOut }) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		capture := &pluginStartupHealthCapture{header: make(http.Header), status: http.StatusOK}
+		next.ServeHTTP(capture, r)
+		for key, values := range capture.header {
+			w.Header()[key] = append([]string(nil), values...)
+		}
+		var body map[string]interface{}
+		if err := json.Unmarshal(capture.body.Bytes(), &body); err != nil {
+			http.Error(w, "invalid base health response", http.StatusInternalServerError)
+			return
+		}
+		body["plugin_startup"] = statuses
+		body["plugin_startup_hint"] = pluginrunner.PluginStartupTimeoutHint
+		w.Header().Del("Content-Length")
+		w.WriteHeader(capture.status)
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			log.Printf("health startup-status response: %v", err)
+		}
+	})
+}
+
 func buildHTTPMux(api *daemon.Handler, sse *daemon.SSEManager, cfg *config.Config,
 	bus *eventbus.EventBus, missionEng *missionengine.Engine, home string,
 	reloaders ...*configReloadCoordinator) *http.ServeMux {
